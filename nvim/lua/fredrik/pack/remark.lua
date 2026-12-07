@@ -181,7 +181,8 @@ local function fetch_files(state, cb)
 					return notify("couldn't load the PR's files:\n" .. (err or ""), vim.log.levels.ERROR)
 				end
 				for _, f in ipairs(files.nodes) do
-					list[#list + 1] = { path = f.path, change = f.changeType, viewed = f.viewerViewedState }
+					local viewed = f.viewerViewedState
+					list[#list + 1] = { path = f.path, change = f.changeType, viewed = viewed, confirmed = viewed }
 				end
 				if files.pageInfo.hasNextPage then
 					return page(files.pageInfo.endCursor)
@@ -201,15 +202,35 @@ local function with_files(state, cb)
 	fetch_files(state, cb)
 end
 
-local function set_viewed(state, file, viewed, cb)
-	local mutation = MARK_MUTATION:format(viewed and "markFileAsViewed" or "unmarkFileAsViewed")
+-- Sends a file's current viewed state to GitHub. One request per file at a
+-- time; if it was toggled again meanwhile, the newer state goes out next.
+local inflight = {}
+local function sync_viewed(state, file, on_revert)
+	if inflight[file.path] then
+		return
+	end
+	local want = file.viewed == "VIEWED"
+	inflight[file.path] = true
+	local mutation = MARK_MUTATION:format(want and "markFileAsViewed" or "unmarkFileAsViewed")
 	graphql(mutation, { id = state.pr_id, path = file.path }, function(res, err)
+		inflight[file.path] = nil
 		if not res then
-			return notify("couldn't update " .. file.path .. ":\n" .. (err or ""), vim.log.levels.ERROR)
+			file.viewed = file.confirmed
+			notify("couldn't update " .. file.path .. " on GitHub:\n" .. (err or ""), vim.log.levels.ERROR)
+			return on_revert and on_revert()
 		end
-		file.viewed = viewed and "VIEWED" or "UNVIEWED"
-		cb()
+		file.confirmed = want and "VIEWED" or "UNVIEWED"
+		if (file.viewed == "VIEWED") ~= want then
+			sync_viewed(state, file, on_revert)
+		end
 	end)
+end
+
+-- Updates the state right away and syncs it in the background, so the UI
+-- never waits on GitHub. on_revert runs if GitHub refuses.
+local function set_viewed(state, file, viewed, on_revert)
+	file.viewed = viewed and "VIEWED" or "UNVIEWED"
+	sync_viewed(state, file, on_revert)
 end
 
 local function progress(list)
@@ -247,20 +268,22 @@ local function files_picker(state)
 		end
 		local function title()
 			local done, total = progress(list)
-			return ("PR #%d: %d/%d viewed  (<Tab> toggle viewed)"):format(state.pr, done, total)
+			return ("PR #%d: %d/%d viewed  (<Tab> check/uncheck)"):format(state.pr, done, total)
 		end
-		-- toggle and move on straight away, so several files can be ticked in a
-		-- row while GitHub catches up
+		local function redraw(picker)
+			picker.title = title()
+			picker:update_titles()
+			picker.list:update({ force = true })
+		end
 		local function toggle(picker, item, step)
 			if not item then
 				return
 			end
-			picker.list:move(step)
 			set_viewed(state, item.f, item.f.viewed ~= "VIEWED", function()
-				picker.title = title()
-				picker:update_titles()
-				picker:refresh()
+				redraw(picker)
 			end)
+			picker.list:move(step)
+			redraw(picker)
 		end
 		Snacks.picker.pick({
 			title = title(),
@@ -332,28 +355,27 @@ local function toggle_current_viewed()
 		end
 		local file = list[idx]
 		local viewed = file.viewed ~= "VIEWED"
-		set_viewed(state, file, viewed, function()
-			local done, total = progress(list)
-			if not viewed then
-				return notify(("unmarked %s (%d/%d viewed)"):format(file.path, done, total))
-			end
-			local deleted_left = 0
-			for step = 1, #list - 1 do
-				local next_file = list[(idx + step - 1) % #list + 1]
-				if next_file.viewed ~= "VIEWED" then
-					if next_file.change ~= "DELETED" then
-						notify(("%d/%d viewed, next: %s"):format(done, total, next_file.path))
-						return open_file(state, next_file)
-					end
-					deleted_left = deleted_left + 1
+		set_viewed(state, file, viewed)
+		local done, total = progress(list)
+		if not viewed then
+			return notify(("unmarked %s (%d/%d viewed)"):format(file.path, done, total))
+		end
+		local deleted_left = 0
+		for step = 1, #list - 1 do
+			local next_file = list[(idx + step - 1) % #list + 1]
+			if next_file.viewed ~= "VIEWED" then
+				if next_file.change ~= "DELETED" then
+					notify(("%d/%d viewed, next: %s"):format(done, total, next_file.path))
+					return open_file(state, next_file)
 				end
+				deleted_left = deleted_left + 1
 			end
-			if deleted_left > 0 then
-				notify(("%d/%d viewed, %d deleted file(s) left, check them in the file list"):format(done, total, deleted_left))
-			else
-				notify(("all %d files viewed"):format(total))
-			end
-		end)
+		end
+		if deleted_left > 0 then
+			notify(("%d/%d viewed, %d deleted file(s) left, check them in the file list"):format(done, total, deleted_left))
+		else
+			notify(("all %d files viewed"):format(total))
+		end
 	end)
 end
 
