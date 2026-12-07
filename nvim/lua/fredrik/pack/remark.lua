@@ -139,20 +139,32 @@ local function start_pr_review(pr)
 			notify(what .. " failed:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
 		end
 
+		-- Fetch GitHub's pull/N/head ref straight into a local branch instead of
+		-- `gh pr checkout`: that needs the PR branch in origin's fetch refspec,
+		-- which single-branch monorepo clones don't have. Works for forks too.
+		local pr_branch = ("review/%d"):format(pr.number)
 		notify(("checking out #%d..."):format(pr.number))
-		run({ "gh", "pr", "checkout", tostring(pr.number) }, function(out)
+		run({ "git", "fetch", "origin", ("+refs/pull/%d/head:refs/heads/%s"):format(pr.number, pr_branch) }, function(out)
 			if out.code ~= 0 then
-				return fail("gh pr checkout", out)
+				return fail("fetching the PR", out)
 			end
-			local _, pr_branch = git({ "branch", "--show-current" })
-			local _, pr_head = git({ "rev-parse", "HEAD" })
-			state.branch, state.head = pr_branch, pr_head
+			-- lets `gh pr view` (and remark's GitHub export) find the PR from this branch
+			git({ "config", ("branch.%s.remote"):format(pr_branch), "origin" })
+			git({ "config", ("branch.%s.merge"):format(pr_branch), ("refs/pull/%d/head"):format(pr.number) })
 			-- mark it, so cleanup only ever offers branches made for reviews
 			git({ "config", ("branch.%s.remarkReview"):format(pr_branch), "true" })
+			local switched, err = git({ "switch", pr_branch })
+			if not switched then
+				return fail("switching to " .. pr_branch, { stderr = err })
+			end
+			local _, pr_head = git({ "rev-parse", "HEAD" })
+			state.branch, state.head = pr_branch, pr_head
 			run({ "gh", "pr", "view", tostring(pr.number), "--json", "baseRefName", "-q", ".baseRefName" }, function(view)
 				local base_branch = view.code == 0 and vim.trim(view.stdout) or "main"
 				state.base = "origin/" .. base_branch
-				run({ "git", "fetch", "origin", base_branch }, function()
+				-- explicit refspec, so origin/<base> exists even if it isn't fetched normally
+				local refspec = ("+refs/heads/%s:refs/remotes/origin/%s"):format(base_branch, base_branch)
+				run({ "git", "fetch", "origin", refspec }, function()
 					write_state(state)
 					vim.cmd("checktime")
 					apply_base(state)
@@ -201,8 +213,7 @@ local function finish_pr_review(state)
 
 		-- delete the review branch unless something was committed on it
 		local _, tip = git({ "rev-parse", state.branch })
-		local _, ahead = git({ "rev-list", "--count", state.branch .. "@{upstream}.." .. state.branch })
-		if tip == state.head or ahead == "0" then
+		if tip == state.head then
 			git({ "branch", "-D", state.branch })
 		else
 			notify(("kept branch %s, it has local commits"):format(state.branch), vim.log.levels.WARN)
@@ -224,6 +235,30 @@ local function finish_pr_review(state)
 		vim.cmd("checktime")
 		require("remark").clear() -- asks before discarding leftover comments
 		notify(("finished reviewing #%d"):format(state.pr))
+	end)
+end
+
+local function update_pr(state)
+	local ok, dirty = git({ "status", "--porcelain", "--untracked-files=no" })
+	if not ok or dirty ~= "" then
+		return notify("commit or discard your edits on the PR branch first", vim.log.levels.WARN)
+	end
+	notify(("fetching #%d..."):format(state.pr))
+	run({ "git", "fetch", "origin", ("refs/pull/%d/head"):format(state.pr) }, function(out)
+		if out.code ~= 0 then
+			return notify("fetching the PR failed:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
+		end
+		local _, new_head = git({ "rev-parse", "FETCH_HEAD" })
+		if new_head == state.head then
+			return notify(("#%d is up to date"):format(state.pr))
+		end
+		-- the tree is clean and the branch is ours, so a hard reset also covers force-pushes
+		git({ "reset", "--hard", "FETCH_HEAD" })
+		state.head = new_head
+		write_state(state)
+		vim.cmd("checktime")
+		apply_base(state)
+		notify(("updated #%d to %s"):format(state.pr, new_head:sub(1, 8)))
 	end)
 end
 
@@ -291,6 +326,9 @@ local function menu()
 	if state then
 		add(("PR #%d: show hunks"):format(state.pr), function()
 			Snacks.picker.git_diff({ base = state.base })
+		end)
+		add(("PR #%d: update to latest commits"):format(state.pr), function()
+			update_pr(state)
 		end)
 		add(("PR #%d: create pending GitHub review"):format(state.pr), function()
 			require("remark").export("github")
