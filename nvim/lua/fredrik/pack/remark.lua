@@ -111,6 +111,238 @@ local function confirm(prompt, yes, fn)
 end
 
 ---------------------------------------------------------------------------
+-- Viewed files, synced with the "Viewed" checkboxes on GitHub, so progress
+-- shows in both places and GitHub resets files that change after viewing.
+---------------------------------------------------------------------------
+
+local FILES_QUERY = [[
+query($id: ID!, $after: String) {
+  node(id: $id) {
+    ... on PullRequest {
+      files(first: 100, after: $after) {
+        nodes { path changeType viewerViewedState }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}]]
+
+local MARK_MUTATION = [[
+mutation($id: ID!, $path: String!) {
+  %s(input: { pullRequestId: $id, path: $path }) { clientMutationId }
+}]]
+
+local ICONS = {
+	VIEWED = { "✓ ", "DiagnosticOk" },
+	UNVIEWED = { "○ ", "Comment" },
+	DISMISSED = { "! ", "DiagnosticWarn" }, -- changed since you viewed it
+}
+
+-- { pr = N, list = { { path, change, viewed } } }, in GitHub's file order
+local files_cache = nil
+
+local function graphql(query, vars, cb)
+	local cmd = { "gh", "api", "graphql", "-f", "query=" .. query }
+	for k, v in pairs(vars) do
+		vim.list_extend(cmd, { "-f", k .. "=" .. v })
+	end
+	run(cmd, function(out)
+		local ok, res = pcall(vim.json.decode, out.stdout or "")
+		if out.code ~= 0 or not ok or res.errors then
+			local err = ok and res.errors and vim.inspect(res.errors) or out.stderr
+			return cb(nil, err)
+		end
+		cb(res)
+	end)
+end
+
+-- the PR's node id, needed by the GraphQL calls
+local function with_pr_id(state, cb)
+	if state.pr_id then
+		return cb(state.pr_id)
+	end
+	run({ "gh", "pr", "view", tostring(state.pr), "--json", "id", "-q", ".id" }, function(out)
+		if out.code ~= 0 then
+			return notify("couldn't look up the PR:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
+		end
+		state.pr_id = vim.trim(out.stdout)
+		write_state(state)
+		cb(state.pr_id)
+	end)
+end
+
+local function fetch_files(state, cb)
+	with_pr_id(state, function(id)
+		local list = {}
+		local function page(after)
+			graphql(FILES_QUERY, { id = id, after = after }, function(res, err)
+				local files = res and vim.tbl_get(res, "data", "node", "files")
+				if not files then
+					return notify("couldn't load the PR's files:\n" .. (err or ""), vim.log.levels.ERROR)
+				end
+				for _, f in ipairs(files.nodes) do
+					list[#list + 1] = { path = f.path, change = f.changeType, viewed = f.viewerViewedState }
+				end
+				if files.pageInfo.hasNextPage then
+					return page(files.pageInfo.endCursor)
+				end
+				files_cache = { pr = state.pr, list = list }
+				cb(list)
+			end)
+		end
+		page(nil)
+	end)
+end
+
+local function with_files(state, cb)
+	if files_cache and files_cache.pr == state.pr then
+		return cb(files_cache.list)
+	end
+	fetch_files(state, cb)
+end
+
+local function set_viewed(state, file, viewed, cb)
+	local mutation = MARK_MUTATION:format(viewed and "markFileAsViewed" or "unmarkFileAsViewed")
+	graphql(mutation, { id = state.pr_id, path = file.path }, function(res, err)
+		if not res then
+			return notify("couldn't update " .. file.path .. ":\n" .. (err or ""), vim.log.levels.ERROR)
+		end
+		file.viewed = viewed and "VIEWED" or "UNVIEWED"
+		cb()
+	end)
+end
+
+local function progress(list)
+	local done = 0
+	for _, f in ipairs(list) do
+		if f.viewed == "VIEWED" then
+			done = done + 1
+		end
+	end
+	return done, #list
+end
+
+local function repo_root()
+	local _, root = git({ "rev-parse", "--show-toplevel" })
+	return root
+end
+
+-- open a PR file at its first change
+local function open_file(state, file)
+	if file.change == "DELETED" then
+		return notify(file.path .. " is deleted in this PR, its diff is in the file list preview")
+	end
+	vim.cmd.edit(vim.fn.fnameescape(repo_root() .. "/" .. file.path))
+	local _, diff = git({ "diff", "-U0", "--merge-base", state.base, "--", file.path })
+	local line = tonumber(diff:match("@@ %-%d+,?%d* %+(%d+)")) or 1
+	pcall(vim.api.nvim_win_set_cursor, 0, { math.max(line, 1), 0 })
+end
+
+local function files_picker(state)
+	-- always refetch, to pick up anything marked on the web
+	fetch_files(state, function(list)
+		local items = {}
+		for i, f in ipairs(list) do
+			items[i] = { text = f.path, f = f }
+		end
+		local function title()
+			local done, total = progress(list)
+			return ("PR #%d: %d/%d viewed  (<a-v> toggle viewed)"):format(state.pr, done, total)
+		end
+		Snacks.picker.pick({
+			title = title(),
+			finder = function()
+				return items
+			end,
+			format = function(item)
+				local icon = ICONS[item.f.viewed] or ICONS.UNVIEWED
+				return { { icon[1], icon[2] }, { item.f.path } }
+			end,
+			preview = function(ctx)
+				if ctx.item.diff == nil then
+					local _, diff = git({ "diff", "--merge-base", state.base, "--", ctx.item.f.path })
+					ctx.item.diff = diff
+				end
+				if ctx.item.diff == "" then
+					return ctx.preview:set_lines({ "no local diff for this file (renamed or not fetched?)" })
+				end
+				return require("snacks.picker.preview").diff(ctx)
+			end,
+			confirm = function(picker, item)
+				picker:close()
+				if item then
+					open_file(state, item.f)
+				end
+			end,
+			actions = {
+				toggle_viewed = function(picker, item)
+					if not item then
+						return
+					end
+					set_viewed(state, item.f, item.f.viewed ~= "VIEWED", function()
+						picker.title = title()
+						picker:update_titles()
+						picker:refresh()
+					end)
+				end,
+			},
+			win = {
+				input = { keys = { ["<a-v>"] = { "toggle_viewed", mode = { "n", "i" } } } },
+				list = { keys = { ["<a-v>"] = "toggle_viewed" } },
+			},
+		})
+	end)
+end
+
+-- Mark the current file viewed and move on to the next unviewed one, like
+-- ticking "Viewed" on GitHub. On a file that's already viewed, unmarks it.
+local function toggle_current_viewed()
+	local state = read_state()
+	if not state then
+		return notify("not reviewing a PR", vim.log.levels.WARN)
+	end
+	local root = repo_root()
+	local name = vim.api.nvim_buf_get_name(0)
+	local rel = vim.fs.relpath(vim.uv.fs_realpath(root) or root, vim.uv.fs_realpath(name) or name)
+	with_files(state, function(list)
+		local idx
+		for i, f in ipairs(list) do
+			if f.path == rel then
+				idx = i
+				break
+			end
+		end
+		if not idx then
+			return notify(("%s isn't part of PR #%d"):format(rel or name, state.pr), vim.log.levels.WARN)
+		end
+		local file = list[idx]
+		local viewed = file.viewed ~= "VIEWED"
+		set_viewed(state, file, viewed, function()
+			local done, total = progress(list)
+			if not viewed then
+				return notify(("unmarked %s (%d/%d viewed)"):format(file.path, done, total))
+			end
+			local deleted_left = 0
+			for step = 1, #list - 1 do
+				local next_file = list[(idx + step - 1) % #list + 1]
+				if next_file.viewed ~= "VIEWED" then
+					if next_file.change ~= "DELETED" then
+						notify(("%d/%d viewed, next: %s"):format(done, total, next_file.path))
+						return open_file(state, next_file)
+					end
+					deleted_left = deleted_left + 1
+				end
+			end
+			if deleted_left > 0 then
+				notify(("%d/%d viewed, %d deleted file(s) left, check them in the file list"):format(done, total, deleted_left))
+			else
+				notify(("all %d files viewed"):format(total))
+			end
+		end)
+	end)
+end
+
+---------------------------------------------------------------------------
 -- Combined steps
 ---------------------------------------------------------------------------
 
@@ -159,8 +391,11 @@ local function start_pr_review(pr)
 			end
 			local _, pr_head = git({ "rev-parse", "HEAD" })
 			state.branch, state.head = pr_branch, pr_head
-			run({ "gh", "pr", "view", tostring(pr.number), "--json", "baseRefName", "-q", ".baseRefName" }, function(view)
-				local base_branch = view.code == 0 and vim.trim(view.stdout) or "main"
+			run({ "gh", "pr", "view", tostring(pr.number), "--json", "baseRefName,id" }, function(view)
+				local ok, info = pcall(vim.json.decode, view.stdout or "")
+				info = view.code == 0 and ok and info or {}
+				local base_branch = info.baseRefName or "main"
+				state.pr_id = info.id
 				state.base = "origin/" .. base_branch
 				-- explicit refspec, so origin/<base> exists even if it isn't fetched normally
 				local refspec = ("+refs/heads/%s:refs/remotes/origin/%s"):format(base_branch, base_branch)
@@ -170,7 +405,8 @@ local function start_pr_review(pr)
 					apply_base(state)
 					require("remark").start()
 					notify(("reviewing #%d against %s"):format(pr.number, state.base))
-					Snacks.picker.git_diff({ base = state.base })
+					files_cache = nil
+					files_picker(state)
 				end)
 			end)
 		end)
@@ -231,6 +467,7 @@ local function finish_pr_review(state)
 		end
 
 		clear_state()
+		files_cache = nil
 		reset_base()
 		vim.cmd("checktime")
 		require("remark").clear() -- asks before discarding leftover comments
@@ -324,6 +561,9 @@ local function menu()
 	end
 
 	if state then
+		add(("PR #%d: files (viewed progress)"):format(state.pr), function()
+			files_picker(state)
+		end)
 		add(("PR #%d: show hunks"):format(state.pr), function()
 			Snacks.picker.git_diff({ base = state.base })
 		end)
@@ -375,3 +615,4 @@ vim.keymap.set({ "n", "x" }, "<leader>mc", "<cmd>RemarkComment<cr>", { desc = "C
 vim.keymap.set("n", "<leader>mf", "<cmd>RemarkComment!<cr>", { desc = "Comment file" })
 vim.keymap.set("n", "<leader>me", "<cmd>RemarkEdit<cr>", { desc = "Edit comment" })
 vim.keymap.set("n", "<leader>mx", "<cmd>RemarkDelete<cr>", { desc = "Delete comment" })
+vim.keymap.set("n", "<leader>mr", toggle_current_viewed, { desc = "Mark file viewed, go to next" })
