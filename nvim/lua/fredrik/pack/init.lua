@@ -59,6 +59,7 @@ vim.pack.add({
 
 	-- Git
 	"https://github.com/lewis6991/gitsigns.nvim",
+	"https://github.com/smnatale/remark.nvim",
 
 	-- Markdown
 	"https://github.com/MeanderingProgrammer/render-markdown.nvim",
@@ -97,6 +98,7 @@ require("fredrik.pack.harpoon")
 require("fredrik.pack.markdown")
 require("fredrik.pack.rainbow")
 require("fredrik.pack.sidekick")
+require("fredrik.pack.remark")
 
 -- Defer heavy, rarely-used plugins
 vim.schedule(function()
