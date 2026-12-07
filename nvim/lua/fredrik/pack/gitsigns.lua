@@ -36,7 +36,11 @@ require("gitsigns").setup({
 		vim.keymap.set("n", "<leader>gR", gs.reset_buffer, { desc = "Reset Buffer" })
 		vim.keymap.set("n", "<leader>gp", gs.preview_hunk, { desc = "Preview Hunk" })
 		vim.keymap.set("n", "<leader>gS", gs.stage_hunk, { desc = "Stage Hunk" })
-		vim.keymap.set("n", "<leader>gD", gs.preview_hunk_inline, { desc = "Preview Hunk Inline" })
+		-- Deleted lines inline in the whole buffer, against the current base.
+		-- Press again to close it.
+		vim.keymap.set("n", "<leader>gD", function()
+			gs.diffthis(nil, { unified = true })
+		end, { desc = "Toggle Inline Diff" })
 
 		-- Side-by-side diff against the current base (the PR base during a
 		-- review). Press again to close it.
