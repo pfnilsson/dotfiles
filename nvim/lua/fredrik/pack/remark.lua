@@ -247,7 +247,20 @@ local function files_picker(state)
 		end
 		local function title()
 			local done, total = progress(list)
-			return ("PR #%d: %d/%d viewed  (<a-v> toggle viewed)"):format(state.pr, done, total)
+			return ("PR #%d: %d/%d viewed  (<Tab> toggle viewed)"):format(state.pr, done, total)
+		end
+		-- toggle and move on straight away, so several files can be ticked in a
+		-- row while GitHub catches up
+		local function toggle(picker, item, step)
+			if not item then
+				return
+			end
+			picker.list:move(step)
+			set_viewed(state, item.f, item.f.viewed ~= "VIEWED", function()
+				picker.title = title()
+				picker:update_titles()
+				picker:refresh()
+			end)
 		end
 		Snacks.picker.pick({
 			title = title(),
@@ -275,20 +288,22 @@ local function files_picker(state)
 				end
 			end,
 			actions = {
-				toggle_viewed = function(picker, item)
-					if not item then
-						return
-					end
-					set_viewed(state, item.f, item.f.viewed ~= "VIEWED", function()
-						picker.title = title()
-						picker:update_titles()
-						picker:refresh()
-					end)
+				toggle_viewed_down = function(picker, item)
+					toggle(picker, item, 1)
+				end,
+				toggle_viewed_up = function(picker, item)
+					toggle(picker, item, -1)
 				end,
 			},
+			-- <Tab> is multi-select in other pickers, which this list has no use for
 			win = {
-				input = { keys = { ["<a-v>"] = { "toggle_viewed", mode = { "n", "i" } } } },
-				list = { keys = { ["<a-v>"] = "toggle_viewed" } },
+				input = {
+					keys = {
+						["<Tab>"] = { "toggle_viewed_down", mode = { "n", "i" } },
+						["<S-Tab>"] = { "toggle_viewed_up", mode = { "n", "i" } },
+					},
+				},
+				list = { keys = { ["<Tab>"] = "toggle_viewed_down", ["<S-Tab>"] = "toggle_viewed_up" } },
 			},
 		})
 	end)
