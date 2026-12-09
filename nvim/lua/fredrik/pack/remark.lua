@@ -581,6 +581,271 @@ local function cleanup_branches()
 	})
 end
 
+-- Comment with a GitHub suggestion: the commented lines prefilled in a
+-- ```suggestion block to edit, and the cursor on the first line for a note.
+-- GitHub offers to apply it when the comment lands inline on those lines.
+local function suggest_selection()
+	local l1, l2 = vim.fn.line("."), vim.fn.line(".")
+	if vim.fn.mode():match("^[vV\22]") then
+		l1, l2 = math.min(vim.fn.line("v"), l2), math.max(vim.fn.line("v"), l2)
+		vim.cmd("normal! \27") -- leave visual mode
+	end
+	local code = vim.api.nvim_buf_get_lines(0, l1 - 1, l2, false)
+	require("remark").comment({ line1 = l1, line2 = l2 })
+
+	-- only fill a fresh comment box, never one with existing text or a draft
+	local buf = vim.api.nvim_get_current_buf()
+	if not vim.api.nvim_buf_get_name(buf):match("^remark://") then
+		return
+	end
+	local current = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+	if #current > 1 or (current[1] or "") ~= "" then
+		return
+	end
+	local fence = "```"
+	while vim.iter(code):any(function(line)
+		return line:find(fence, 1, true) ~= nil
+	end) do
+		fence = fence .. "`"
+	end
+	local lines = { "", fence .. "suggestion" }
+	vim.list_extend(lines, code)
+	table.insert(lines, fence)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.api.nvim_win_set_cursor(0, { 1, 0 })
+end
+
+---------------------------------------------------------------------------
+-- Edits to suggestions: edit the PR's code in place, then turn each changed
+-- block into a remark comment holding a ```suggestion, and put the file back
+-- to the PR's version.
+---------------------------------------------------------------------------
+
+local function fenced(lines)
+	local fence = "```"
+	while vim.iter(lines):any(function(line)
+		return line:find(fence, 1, true) ~= nil
+	end) do
+		fence = fence .. "`"
+	end
+	local out = { fence .. "suggestion" }
+	vim.list_extend(out, lines)
+	table.insert(out, fence)
+	return out
+end
+
+-- the file as it is in the PR (HEAD of the review branch), nil if it isn't there
+local function head_lines(path)
+	local out = vim.system({ "git", "show", "HEAD:" .. path }, { text = true }):wait()
+	if out.code ~= 0 then
+		return nil
+	end
+	local lines = vim.split(out.stdout, "\n", { plain = true })
+	if lines[#lines] == "" then
+		table.remove(lines)
+	end
+	return lines
+end
+
+-- new-side line ranges GitHub lets you comment on: the PR's hunks with the
+-- 3 lines of context it shows around them
+local function commentable(state, path)
+	local _, diff = git({ "diff", "-U3", "--merge-base", state.base, "HEAD", "--", path })
+	local ranges = {}
+	for start, count in diff:gmatch("\n@@ %-%d+,?%d* %+(%d+),?(%d*) @@") do
+		start, count = tonumber(start), tonumber(count ~= "" and count or "1")
+		ranges[#ranges + 1] = { start, start + count - 1 }
+	end
+	return ranges
+end
+
+local function inside(ranges, l1, l2)
+	for _, r in ipairs(ranges) do
+		if l1 >= r[1] and l2 <= r[2] then
+			return true
+		end
+	end
+	return false
+end
+
+-- Turns the buffer's edits into suggestion blocks and reverts them in the
+-- buffer, bottom up like an undo so existing comments keep their places.
+-- Returns the blocks in file order, nil when the buffer matches the PR.
+local function take_edits(state, buf, path)
+	local old = head_lines(path)
+	if not old then
+		return nil, path .. " isn't in the PR, so it can't take suggestions"
+	end
+	local new = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+	local diff = (vim.text and vim.text.diff) or vim.diff
+	local hunks = diff(table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices" })
+	if #hunks == 0 then
+		return nil
+	end
+
+	local ranges = commentable(state, path)
+	local blocks = {}
+	for _, h in ipairs(hunks) do
+		local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
+		local added = vim.list_slice(new, sb, sb + cb - 1)
+		local block
+		if ca > 0 then
+			block = { l1 = sa, l2 = sa + ca - 1, code = added }
+		elseif sa > 0 then
+			-- pure insertion: GitHub needs a line to hang it on, use the one above
+			block = { l1 = sa, l2 = sa, code = vim.list_extend({ old[sa] }, added) }
+		else
+			block = { l1 = 1, l2 = 1, code = vim.list_extend(vim.list_slice(added), { old[1] }) }
+		end
+		block.buf, block.path = buf, path
+		block.inline = inside(ranges, block.l1, block.l2)
+		blocks[#blocks + 1] = block
+	end
+
+	for i = #hunks, 1, -1 do
+		local sa, ca, sb, cb = hunks[i][1], hunks[i][2], hunks[i][3], hunks[i][4]
+		local removed = vim.list_slice(old, sa, sa + ca - 1)
+		if cb > 0 then
+			vim.api.nvim_buf_set_lines(buf, sb - 1, sb - 1 + cb, false, removed)
+		else
+			vim.api.nvim_buf_set_lines(buf, sb, sb, false, removed)
+		end
+	end
+	-- write the PR's version back to disk, skipping format-on-save and friends
+	vim.api.nvim_buf_call(buf, function()
+		vim.cmd("silent noautocmd write")
+	end)
+	return blocks
+end
+
+-- Opens a comment box per block, prefilled with its suggestion and the
+-- cursor on the first line for a note. Closing the box without saving still
+-- keeps the suggestion, just without a note.
+local function ask_notes(blocks, done)
+	local i = 0
+	local function next_block()
+		i = i + 1
+		local block = blocks[i]
+		if not block then
+			return done()
+		end
+		vim.api.nvim_set_current_buf(block.buf)
+		vim.api.nvim_win_set_cursor(0, { block.l1, 0 })
+		require("remark").comment({ line1 = block.l1, line2 = block.l2 })
+		local fbuf, fwin = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+		if not vim.api.nvim_buf_get_name(fbuf):match("^remark://") then
+			notify(("couldn't comment on %s:%d"):format(block.path, block.l1), vim.log.levels.WARN)
+			return next_block()
+		end
+		-- lines that already have a comment: add the suggestion below its text
+		local lines = vim.api.nvim_buf_get_lines(fbuf, 0, -1, false)
+		local fresh = #lines <= 1 and (lines[1] or "") == ""
+		local body = fenced(block.code)
+		if fresh then
+			table.insert(body, 1, "")
+			vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, body)
+			vim.api.nvim_win_set_cursor(fwin, { 1, 0 })
+		else
+			table.insert(body, 1, "")
+			vim.api.nvim_buf_set_lines(fbuf, -1, -1, false, body)
+		end
+		local where = ("%d/%d  %s:%d"):format(i, #blocks, block.path, block.l1)
+		vim.api.nvim_win_set_config(fwin, { title = " Note for suggestion " .. where .. " ", title_pos = "center" })
+		vim.api.nvim_create_autocmd("WinClosed", {
+			pattern = tostring(fwin),
+			once = true,
+			callback = function()
+				vim.schedule(function()
+					if vim.api.nvim_buf_is_valid(fbuf) and vim.bo[fbuf].modified then
+						vim.api.nvim_buf_call(fbuf, function()
+							vim.cmd("silent write")
+						end)
+					end
+					next_block()
+				end)
+			end,
+		})
+	end
+	next_block()
+end
+
+local function convert_edits(bufs)
+	local state = read_state()
+	local root = repo_root()
+	local blocks, problems = {}, {}
+	for _, buf in ipairs(bufs) do
+		local name = vim.api.nvim_buf_get_name(buf)
+		local path = vim.fs.relpath(vim.uv.fs_realpath(root) or root, vim.uv.fs_realpath(name) or name)
+		if path then
+			local found, err = take_edits(state, buf, path)
+			vim.list_extend(blocks, found or {})
+			problems[#problems + 1] = err
+		end
+	end
+	for _, err in ipairs(problems) do
+		notify(err, vim.log.levels.WARN)
+	end
+	if #blocks == 0 then
+		return false
+	end
+	local outside = #vim.tbl_filter(function(b)
+		return not b.inline
+	end, blocks)
+	ask_notes(blocks, function()
+		local msg = ("%d suggestion(s) added"):format(#blocks)
+		if outside > 0 then
+			msg = msg
+				.. (", %d on lines the PR didn't change, so GitHub gets those as plain comments in the review text"):format(
+					outside
+				)
+			return notify(msg, vim.log.levels.WARN)
+		end
+		notify(msg)
+	end)
+	return true
+end
+
+-- every buffer with edits plus every file with saved edits
+local function edited_buffers()
+	local bufs, seen = {}, {}
+	local root = repo_root()
+	local _, out = git({ "diff", "--name-only", "HEAD" })
+	for path in out:gmatch("[^\n]+") do
+		local buf = vim.fn.bufadd(root .. "/" .. path)
+		vim.fn.bufload(buf)
+		seen[buf] = true
+		bufs[#bufs + 1] = buf
+	end
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		if not seen[buf] and vim.bo[buf].modified and vim.bo[buf].buftype == "" then
+			bufs[#bufs + 1] = buf
+		end
+	end
+	table.sort(bufs, function(a, b)
+		return vim.api.nvim_buf_get_name(a) < vim.api.nvim_buf_get_name(b)
+	end)
+	return bufs
+end
+
+local function suggest_all_edits()
+	if not read_state() then
+		return notify("not reviewing a PR", vim.log.levels.WARN)
+	end
+	if not convert_edits(edited_buffers()) then
+		notify("no edits to turn into suggestions")
+	end
+end
+
+-- <leader>ms: in a PR review, turn this file's edits into suggestions;
+-- otherwise (or with a selection) suggest on the selected lines by hand
+local function suggest()
+	local visual = vim.fn.mode():match("^[vV\22]")
+	if not visual and read_state() and convert_edits({ vim.api.nvim_get_current_buf() }) then
+		return
+	end
+	suggest_selection()
+end
+
 ---------------------------------------------------------------------------
 -- The menu
 ---------------------------------------------------------------------------
@@ -604,6 +869,7 @@ local function menu()
 		add(("PR #%d: show hunks"):format(state.pr), function()
 			Snacks.picker.git_diff({ base = state.base })
 		end)
+		add(("PR #%d: turn my edits into suggestions"):format(state.pr), suggest_all_edits)
 		add(("PR #%d: update to latest commits"):format(state.pr), function()
 			update_pr(state)
 		end)
@@ -650,6 +916,7 @@ end
 vim.keymap.set("n", "<leader>mm", menu, { desc = "Review menu" })
 vim.keymap.set({ "n", "x" }, "<leader>mc", "<cmd>RemarkComment<cr>", { desc = "Comment line/selection" })
 vim.keymap.set("n", "<leader>mf", "<cmd>RemarkComment!<cr>", { desc = "Comment file" })
+vim.keymap.set({ "n", "x" }, "<leader>ms", suggest, { desc = "Suggest a change (GitHub suggestion)" })
 vim.keymap.set("n", "<leader>me", "<cmd>RemarkEdit<cr>", { desc = "Edit comment" })
 vim.keymap.set("n", "<leader>mx", "<cmd>RemarkDelete<cr>", { desc = "Delete comment" })
 vim.keymap.set("n", "<leader>mr", toggle_current_viewed, { desc = "Mark file viewed, go to next" })
