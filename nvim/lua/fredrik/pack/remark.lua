@@ -646,10 +646,45 @@ local function menu()
 	end)
 end
 
+-- Comment with a GitHub suggestion: the commented lines prefilled in a
+-- ```suggestion block to edit, and the cursor on the first line for a note.
+-- GitHub offers to apply it when the comment lands inline on those lines.
+local function suggest()
+	local l1, l2 = vim.fn.line("."), vim.fn.line(".")
+	if vim.fn.mode():match("^[vV\22]") then
+		l1, l2 = math.min(vim.fn.line("v"), l2), math.max(vim.fn.line("v"), l2)
+		vim.cmd("normal! \27") -- leave visual mode
+	end
+	local code = vim.api.nvim_buf_get_lines(0, l1 - 1, l2, false)
+	require("remark").comment({ line1 = l1, line2 = l2 })
+
+	-- only fill a fresh comment box, never one with existing text or a draft
+	local buf = vim.api.nvim_get_current_buf()
+	if not vim.api.nvim_buf_get_name(buf):match("^remark://") then
+		return
+	end
+	local current = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+	if #current > 1 or (current[1] or "") ~= "" then
+		return
+	end
+	local fence = "```"
+	while vim.iter(code):any(function(line)
+		return line:find(fence, 1, true) ~= nil
+	end) do
+		fence = fence .. "`"
+	end
+	local lines = { "", fence .. "suggestion" }
+	vim.list_extend(lines, code)
+	table.insert(lines, fence)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.api.nvim_win_set_cursor(0, { 1, 0 })
+end
+
 -- Commenting stays on direct keys: it's frequent and needs the visual range.
 vim.keymap.set("n", "<leader>mm", menu, { desc = "Review menu" })
 vim.keymap.set({ "n", "x" }, "<leader>mc", "<cmd>RemarkComment<cr>", { desc = "Comment line/selection" })
 vim.keymap.set("n", "<leader>mf", "<cmd>RemarkComment!<cr>", { desc = "Comment file" })
+vim.keymap.set({ "n", "x" }, "<leader>ms", suggest, { desc = "Suggest a change (GitHub suggestion)" })
 vim.keymap.set("n", "<leader>me", "<cmd>RemarkEdit<cr>", { desc = "Edit comment" })
 vim.keymap.set("n", "<leader>mx", "<cmd>RemarkDelete<cr>", { desc = "Delete comment" })
 vim.keymap.set("n", "<leader>mr", toggle_current_viewed, { desc = "Mark file viewed, go to next" })
