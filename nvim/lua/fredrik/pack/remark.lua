@@ -46,6 +46,40 @@ local function run(cmd, cb)
 	vim.system(cmd, { text = true }, vim.schedule_wrap(cb))
 end
 
+-- Progress for slow steps, as a native progress message: shown in the
+-- command line and, in terminals that support it (Ghostty), as a busy
+-- indicator. Steps are counted ("2/5") rather than given made-up percentages.
+local function new_task(title, total)
+	local opts = { kind = "progress", source = "review", title = title, status = "running" }
+	local count = 0
+	local function echo(msg)
+		local ok, id = pcall(vim.api.nvim_echo, { { msg } }, false, opts)
+		if ok then
+			opts.id = id
+		end
+		vim.cmd("redraw")
+	end
+	return {
+		-- for flows where an optional step turns up, like stashing
+		set_total = function(n)
+			total = n
+		end,
+		step = function(msg)
+			count = count + 1
+			local counter = (total or 1) > 1 and ("%d/%d "):format(count, total) or ""
+			echo(counter .. msg .. "...")
+		end,
+		done = function(msg)
+			opts.status = "success"
+			echo(msg)
+		end,
+		fail = function(msg)
+			opts.status = "failed"
+			echo(msg)
+		end,
+	}
+end
+
 local function state_path()
 	local ok, dir = git({ "rev-parse", "--absolute-git-dir" })
 	return ok and (dir .. "/remark-review.json") or nil
@@ -108,10 +142,12 @@ local function has_leftovers()
 	return count > 0
 end
 
-local function confirm(prompt, yes, fn)
+local function confirm(prompt, yes, fn, on_cancel)
 	vim.ui.select({ yes, "Cancel" }, { prompt = prompt }, function(choice)
 		if choice == yes then
 			fn()
+		elseif on_cancel then
+			on_cancel()
 		end
 	end)
 end
@@ -163,13 +199,14 @@ local function graphql(query, vars, cb)
 end
 
 -- the PR's node id, needed by the GraphQL calls
-local function with_pr_id(state, cb)
+local function with_pr_id(state, cb, on_err)
 	if state.pr_id then
 		return cb(state.pr_id)
 	end
 	run({ "gh", "pr", "view", tostring(state.pr), "--json", "id", "-q", ".id" }, function(out)
 		if out.code ~= 0 then
-			return notify("couldn't look up the PR:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
+			notify("couldn't look up the PR:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
+			return on_err and on_err()
 		end
 		state.pr_id = vim.trim(out.stdout)
 		write_state(state)
@@ -177,14 +214,15 @@ local function with_pr_id(state, cb)
 	end)
 end
 
-local function fetch_files(state, cb)
+local function fetch_files(state, cb, on_err)
 	with_pr_id(state, function(id)
 		local list = {}
 		local function page(after)
 			graphql(FILES_QUERY, { id = id, after = after }, function(res, err)
 				local files = res and vim.tbl_get(res, "data", "node", "files")
 				if not files then
-					return notify("couldn't load the PR's files:\n" .. (err or ""), vim.log.levels.ERROR)
+					notify("couldn't load the PR's files:\n" .. (err or ""), vim.log.levels.ERROR)
+					return on_err and on_err()
 				end
 				for _, f in ipairs(files.nodes) do
 					local viewed = f.viewerViewedState
@@ -198,7 +236,7 @@ local function fetch_files(state, cb)
 			end)
 		end
 		page(nil)
-	end)
+	end, on_err)
 end
 
 local function with_files(state, cb)
@@ -254,20 +292,100 @@ local function repo_root()
 	return root
 end
 
+-- The whole PR's diff, split per file. Loaded once per PR head, in the
+-- background, comparing commits (merge-base..HEAD) so git never scans the
+-- working tree: per-file diffs on every cursor move froze big monorepos.
+local pr_diff = { head = nil, files = nil, waiting = {} }
+
+local function split_diff(text)
+	local starts = {}
+	if text:sub(1, 11) == "diff --git " then
+		starts[1] = 1
+	end
+	local i = 1
+	while true do
+		local at = text:find("\ndiff --git ", i, true)
+		if not at then
+			break
+		end
+		starts[#starts + 1] = at + 1
+		i = at + 1
+	end
+	local files = {}
+	for n, from in ipairs(starts) do
+		local to = starts[n + 1] and starts[n + 1] - 2 or #text
+		local chunk = text:sub(from, to)
+		local path = chunk:match("^diff %-%-git [^\n]- b/([^\n]*)")
+		if path then
+			files[path] = chunk
+		end
+	end
+	return files
+end
+
+local function load_pr_diff(state, cb)
+	if pr_diff.head == state.head and pr_diff.files then
+		return cb(pr_diff.files)
+	end
+	table.insert(pr_diff.waiting, cb)
+	if pr_diff.head == state.head then
+		return -- already loading
+	end
+	pr_diff.head, pr_diff.files = state.head, nil
+	local head = state.head
+	run({ "git", "diff", "--no-color", "--no-ext-diff", "--merge-base", state.base, "HEAD" }, function(out)
+		if pr_diff.head ~= head then
+			return -- the PR moved on while this ran
+		end
+		pr_diff.files = out.code == 0 and split_diff(out.stdout or "") or {}
+		local waiting = pr_diff.waiting
+		pr_diff.waiting = {}
+		for _, fn in ipairs(waiting) do
+			fn(pr_diff.files)
+		end
+	end)
+end
+
+-- first changed line on the new side of a file's diff
+local function first_change(diff)
+	local line
+	for text in diff:gmatch("[^\n]*") do
+		local start = text:match("^@@ %-%d+,?%d* %+(%d+)")
+		if start then
+			line = tonumber(start)
+		elseif line then
+			local c = text:sub(1, 1)
+			if c == "+" or c == "-" then
+				return math.max(line, 1)
+			elseif c == " " then
+				line = line + 1
+			end
+		end
+	end
+	return 1
+end
+
 -- open a PR file at its first change
 local function open_file(state, file)
 	if file.change == "DELETED" then
 		return notify(file.path .. " is deleted in this PR, its diff is in the file list preview")
 	end
 	vim.cmd.edit(vim.fn.fnameescape(repo_root() .. "/" .. file.path))
-	local _, diff = git({ "diff", "-U0", "--merge-base", state.base, "--", top(file.path) })
-	local line = tonumber(diff:match("@@ %-%d+,?%d* %+(%d+)")) or 1
-	pcall(vim.api.nvim_win_set_cursor, 0, { math.max(line, 1), 0 })
+	local diff = pr_diff.head == state.head and pr_diff.files and pr_diff.files[file.path]
+	if not diff then
+		local _
+		_, diff = git({ "diff", "-U0", "--merge-base", state.base, "HEAD", "--", top(file.path) })
+	end
+	pcall(vim.api.nvim_win_set_cursor, 0, { first_change(diff), 0 })
 end
 
 local function files_picker(state)
+	local task = new_task(("PR #%d files"):format(state.pr))
+	task.step("loading the file list")
+	load_pr_diff(state, function() end)
 	-- always refetch, to pick up anything marked on the web
 	fetch_files(state, function(list)
+		task.done(("%d files"):format(#list))
 		local items = {}
 		for i, f in ipairs(list) do
 			items[i] = { text = f.path, f = f }
@@ -291,7 +409,7 @@ local function files_picker(state)
 			picker.list:move(step)
 			redraw(picker)
 		end
-		Snacks.picker.pick({
+		local picker = Snacks.picker.pick({
 			title = title(),
 			finder = function()
 				return items
@@ -301,13 +419,14 @@ local function files_picker(state)
 				return { { icon[1], icon[2] }, { item.f.path } }
 			end,
 			preview = function(ctx)
-				if ctx.item.diff == nil then
-					local _, diff = git({ "diff", "--merge-base", state.base, "--", top(ctx.item.f.path) })
-					ctx.item.diff = diff
+				if not pr_diff.files then
+					return ctx.preview:set_lines({ "loading the diff..." })
 				end
-				if ctx.item.diff == "" then
-					return ctx.preview:set_lines({ "no local diff for this file (renamed or not fetched?)" })
+				local diff = pr_diff.files[ctx.item.f.path]
+				if not diff then
+					return ctx.preview:set_lines({ "no diff for this file (binary?)" })
 				end
+				ctx.item.diff = diff
 				return require("snacks.picker.preview").diff(ctx)
 			end,
 			confirm = function(picker, item)
@@ -335,6 +454,13 @@ local function files_picker(state)
 				list = { keys = { ["<Tab>"] = "toggle_viewed_down", ["<S-Tab>"] = "toggle_viewed_up" } },
 			},
 		})
+		load_pr_diff(state, function()
+			if picker and not picker.closed and picker.preview then
+				picker.preview:show(picker, { force = true })
+			end
+		end)
+	end, function()
+		task.fail("couldn't load the file list")
 	end)
 end
 
@@ -396,6 +522,7 @@ local function start_pr_review(pr)
 	if has_leftovers() then
 		return
 	end
+	local task = new_task(("Review #%d"):format(pr.number), 5)
 
 	local function checkout(stashed)
 		local _, branch = git({ "branch", "--show-current" })
@@ -407,6 +534,7 @@ local function start_pr_review(pr)
 			stash = stashed,
 		}
 		local function fail(what, out)
+			task.fail(what .. " failed")
 			local ref = stashed and stash_ref(stashed)
 			if ref then
 				git({ "stash", "pop", ref })
@@ -418,7 +546,7 @@ local function start_pr_review(pr)
 		-- `gh pr checkout`: that needs the PR branch in origin's fetch refspec,
 		-- which single-branch monorepo clones don't have. Works for forks too.
 		local pr_branch = ("review/%d"):format(pr.number)
-		notify(("checking out #%d..."):format(pr.number))
+		task.step("fetching the PR")
 		run({ "git", "fetch", "origin", ("+refs/pull/%d/head:refs/heads/%s"):format(pr.number, pr_branch) }, function(out)
 			if out.code ~= 0 then
 				return fail("fetching the PR", out)
@@ -428,46 +556,57 @@ local function start_pr_review(pr)
 			git({ "config", ("branch.%s.merge"):format(pr_branch), ("refs/pull/%d/head"):format(pr.number) })
 			-- mark it, so cleanup only ever offers branches made for reviews
 			git({ "config", ("branch.%s.remarkReview"):format(pr_branch), "true" })
-			local switched, err = git({ "switch", pr_branch })
-			if not switched then
-				return fail("switching to " .. pr_branch, { stderr = err })
-			end
-			local _, pr_head = git({ "rev-parse", "HEAD" })
-			state.branch, state.head = pr_branch, pr_head
-			run({ "gh", "pr", "view", tostring(pr.number), "--json", "baseRefName,id" }, function(view)
-				local ok, info = pcall(vim.json.decode, view.stdout or "")
-				info = view.code == 0 and ok and info or {}
-				local base_branch = info.baseRefName or "main"
-				state.pr_id = info.id
-				state.base = "origin/" .. base_branch
-				-- explicit refspec, so origin/<base> exists even if it isn't fetched normally
-				local refspec = ("+refs/heads/%s:refs/remotes/origin/%s"):format(base_branch, base_branch)
-				run({ "git", "fetch", "origin", refspec }, function()
-					write_state(state)
-					vim.cmd("checktime")
-					apply_base(state)
-					require("remark").start()
-					notify(("reviewing #%d against %s"):format(pr.number, state.base))
-					files_cache = nil
-					files_picker(state)
+			task.step("switching to " .. pr_branch)
+			run({ "git", "switch", pr_branch }, function(switched)
+				if switched.code ~= 0 then
+					return fail("switching to " .. pr_branch, switched)
+				end
+				local _, pr_head = git({ "rev-parse", "HEAD" })
+				state.branch, state.head = pr_branch, pr_head
+				task.step("looking up the PR")
+				run({ "gh", "pr", "view", tostring(pr.number), "--json", "baseRefName,id" }, function(view)
+					local ok, info = pcall(vim.json.decode, view.stdout or "")
+					info = view.code == 0 and ok and info or {}
+					local base_branch = info.baseRefName or "main"
+					state.pr_id = info.id
+					state.base = "origin/" .. base_branch
+					-- explicit refspec, so origin/<base> exists even if it isn't fetched normally
+					local refspec = ("+refs/heads/%s:refs/remotes/origin/%s"):format(base_branch, base_branch)
+					task.step("fetching " .. state.base)
+					run({ "git", "fetch", "origin", refspec }, function()
+						write_state(state)
+						vim.cmd("checktime")
+						apply_base(state)
+						require("remark").start()
+						task.done(("reviewing #%d against %s"):format(pr.number, state.base))
+						files_cache = nil
+						files_picker(state)
+					end)
 				end)
 			end)
 		end)
 	end
 
-	local ok, dirty = git({ "status", "--porcelain", "--untracked-files=no" })
-	if ok and dirty ~= "" then
+	task.step("checking for local changes")
+	run({ "git", "status", "--porcelain", "--untracked-files=no" }, function(status)
+		if status.code ~= 0 or vim.trim(status.stdout or "") == "" then
+			return checkout(nil)
+		end
 		local message = ("remark: before reviewing PR #%d"):format(pr.number)
 		confirm("You have local changes", "Stash them and continue", function()
-			local stashed, err = git({ "stash", "push", "-m", message })
-			if not stashed then
-				return notify("git stash failed:\n" .. err, vim.log.levels.ERROR)
-			end
-			checkout(message)
+			task.set_total(6)
+			task.step("stashing your changes")
+			run({ "git", "stash", "push", "-m", message }, function(out)
+				if out.code ~= 0 then
+					task.fail("stash failed")
+					return notify("git stash failed:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
+				end
+				checkout(message)
+			end)
+		end, function()
+			task.fail("cancelled")
 		end)
-	else
-		checkout(nil)
-	end
+	end)
 end
 
 local function pick_pr()
@@ -484,61 +623,78 @@ end
 local function finish_pr_review(state)
 	local prompt = ("Finish reviewing #%d? Switches back to %s"):format(state.pr, state.return_to)
 	confirm(prompt, "Finish", function()
-		local args = state.detached and { "switch", "--detach", state.return_to } or { "switch", state.return_to }
-		local ok, err = git(args)
-		if not ok then
-			return notify("couldn't switch back:\n" .. err, vim.log.levels.ERROR)
-		end
-
-		-- delete the review branch unless something was committed on it
-		local _, tip = git({ "rev-parse", state.branch })
-		if tip == state.head then
-			git({ "branch", "-D", state.branch })
-		else
-			notify(("kept branch %s, it has local commits"):format(state.branch), vim.log.levels.WARN)
-		end
-
-		if state.stash then
-			local ref = stash_ref(state.stash)
-			local popped, perr = false, "couldn't find stash '" .. state.stash .. "'"
-			if ref then
-				popped, perr = git({ "stash", "pop", ref })
+		local task = new_task(("Finish #%d"):format(state.pr), state.stash and 2 or 1)
+		task.step("switching back to " .. state.return_to)
+		local args = state.detached and { "git", "switch", "--detach", state.return_to }
+			or { "git", "switch", state.return_to }
+		run(args, function(out)
+			if out.code ~= 0 then
+				task.fail("couldn't switch back")
+				return notify("couldn't switch back:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
 			end
-			if not popped then
-				notify("didn't restore your stash, run `git stash list`:\n" .. perr, vim.log.levels.WARN)
-			end
-		end
 
-		clear_state()
-		files_cache = nil
-		reset_base()
-		vim.cmd("checktime")
-		require("remark").clear() -- asks before discarding leftover comments
-		notify(("finished reviewing #%d"):format(state.pr))
+			-- delete the review branch unless something was committed on it
+			local _, tip = git({ "rev-parse", state.branch })
+			if tip == state.head then
+				git({ "branch", "-D", state.branch })
+			else
+				notify(("kept branch %s, it has local commits"):format(state.branch), vim.log.levels.WARN)
+			end
+
+			if state.stash then
+				task.step("restoring your stashed changes")
+				local ref = stash_ref(state.stash)
+				local popped, perr = false, "couldn't find stash '" .. state.stash .. "'"
+				if ref then
+					popped, perr = git({ "stash", "pop", ref })
+				end
+				if not popped then
+					notify("didn't restore your stash, run `git stash list`:\n" .. perr, vim.log.levels.WARN)
+				end
+			end
+
+			clear_state()
+			files_cache = nil
+			reset_base()
+			vim.cmd("checktime")
+			task.done(("finished reviewing #%d"):format(state.pr))
+			require("remark").clear() -- asks before discarding leftover comments
+		end)
 	end)
 end
 
 local function update_pr(state)
-	local ok, dirty = git({ "status", "--porcelain", "--untracked-files=no" })
-	if not ok or dirty ~= "" then
-		return notify("commit or discard your edits on the PR branch first", vim.log.levels.WARN)
-	end
-	notify(("fetching #%d..."):format(state.pr))
-	run({ "git", "fetch", "origin", ("refs/pull/%d/head"):format(state.pr) }, function(out)
-		if out.code ~= 0 then
-			return notify("fetching the PR failed:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
+	local task = new_task(("Update #%d"):format(state.pr), 3)
+	task.step("checking for local edits")
+	run({ "git", "status", "--porcelain", "--untracked-files=no" }, function(status)
+		if status.code ~= 0 or vim.trim(status.stdout or "") ~= "" then
+			task.fail("you have edits on the PR branch")
+			return notify("commit or discard your edits on the PR branch first", vim.log.levels.WARN)
 		end
-		local _, new_head = git({ "rev-parse", "FETCH_HEAD" })
-		if new_head == state.head then
-			return notify(("#%d is up to date"):format(state.pr))
-		end
-		-- the tree is clean and the branch is ours, so a hard reset also covers force-pushes
-		git({ "reset", "--hard", "FETCH_HEAD" })
-		state.head = new_head
-		write_state(state)
-		vim.cmd("checktime")
-		apply_base(state)
-		notify(("updated #%d to %s"):format(state.pr, new_head:sub(1, 8)))
+		task.step("fetching the PR")
+		run({ "git", "fetch", "origin", ("refs/pull/%d/head"):format(state.pr) }, function(out)
+			if out.code ~= 0 then
+				task.fail("fetching the PR failed")
+				return notify("fetching the PR failed:\n" .. (out.stderr or ""), vim.log.levels.ERROR)
+			end
+			local _, new_head = git({ "rev-parse", "FETCH_HEAD" })
+			if new_head == state.head then
+				return task.done(("#%d is up to date"):format(state.pr))
+			end
+			-- the tree is clean and the branch is ours, so a hard reset also covers force-pushes
+			task.step("checking out the new commits")
+			run({ "git", "reset", "--hard", "FETCH_HEAD" }, function(reset)
+				if reset.code ~= 0 then
+					task.fail("checking out the new commits failed")
+					return notify("git reset failed:\n" .. (reset.stderr or ""), vim.log.levels.ERROR)
+				end
+				state.head = new_head
+				write_state(state)
+				vim.cmd("checktime")
+				apply_base(state)
+				task.done(("updated #%d to %s"):format(state.pr, new_head:sub(1, 8)))
+			end)
+		end)
 	end)
 end
 
