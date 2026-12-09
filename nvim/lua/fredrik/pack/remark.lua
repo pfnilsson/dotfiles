@@ -285,20 +285,97 @@ local function repo_root()
 	return root
 end
 
+-- The whole PR's diff, split per file. Loaded once per PR head, in the
+-- background, comparing commits (merge-base..HEAD) so git never scans the
+-- working tree: per-file diffs on every cursor move froze big monorepos.
+local pr_diff = { head = nil, files = nil, waiting = {} }
+
+local function split_diff(text)
+	local starts = {}
+	if text:sub(1, 11) == "diff --git " then
+		starts[1] = 1
+	end
+	local i = 1
+	while true do
+		local at = text:find("\ndiff --git ", i, true)
+		if not at then
+			break
+		end
+		starts[#starts + 1] = at + 1
+		i = at + 1
+	end
+	local files = {}
+	for n, from in ipairs(starts) do
+		local to = starts[n + 1] and starts[n + 1] - 2 or #text
+		local chunk = text:sub(from, to)
+		local path = chunk:match("^diff %-%-git [^\n]- b/([^\n]*)")
+		if path then
+			files[path] = chunk
+		end
+	end
+	return files
+end
+
+local function load_pr_diff(state, cb)
+	if pr_diff.head == state.head and pr_diff.files then
+		return cb(pr_diff.files)
+	end
+	table.insert(pr_diff.waiting, cb)
+	if pr_diff.head == state.head then
+		return -- already loading
+	end
+	pr_diff.head, pr_diff.files = state.head, nil
+	local head = state.head
+	run({ "git", "diff", "--no-color", "--no-ext-diff", "--merge-base", state.base, "HEAD" }, function(out)
+		if pr_diff.head ~= head then
+			return -- the PR moved on while this ran
+		end
+		pr_diff.files = out.code == 0 and split_diff(out.stdout or "") or {}
+		local waiting = pr_diff.waiting
+		pr_diff.waiting = {}
+		for _, fn in ipairs(waiting) do
+			fn(pr_diff.files)
+		end
+	end)
+end
+
+-- first changed line on the new side of a file's diff
+local function first_change(diff)
+	local line
+	for text in diff:gmatch("[^\n]*") do
+		local start = text:match("^@@ %-%d+,?%d* %+(%d+)")
+		if start then
+			line = tonumber(start)
+		elseif line then
+			local c = text:sub(1, 1)
+			if c == "+" or c == "-" then
+				return math.max(line, 1)
+			elseif c == " " then
+				line = line + 1
+			end
+		end
+	end
+	return 1
+end
+
 -- open a PR file at its first change
 local function open_file(state, file)
 	if file.change == "DELETED" then
 		return notify(file.path .. " is deleted in this PR, its diff is in the file list preview")
 	end
 	vim.cmd.edit(vim.fn.fnameescape(repo_root() .. "/" .. file.path))
-	local _, diff = git({ "diff", "-U0", "--merge-base", state.base, "--", top(file.path) })
-	local line = tonumber(diff:match("@@ %-%d+,?%d* %+(%d+)")) or 1
-	pcall(vim.api.nvim_win_set_cursor, 0, { math.max(line, 1), 0 })
+	local diff = pr_diff.head == state.head and pr_diff.files and pr_diff.files[file.path]
+	if not diff then
+		local _
+		_, diff = git({ "diff", "-U0", "--merge-base", state.base, "HEAD", "--", top(file.path) })
+	end
+	pcall(vim.api.nvim_win_set_cursor, 0, { first_change(diff), 0 })
 end
 
 local function files_picker(state)
 	local task = new_task(("PR #%d files"):format(state.pr))
 	task.step("loading the file list", 40)
+	load_pr_diff(state, function() end)
 	-- always refetch, to pick up anything marked on the web
 	fetch_files(state, function(list)
 		task.done(("%d files"):format(#list))
@@ -325,7 +402,7 @@ local function files_picker(state)
 			picker.list:move(step)
 			redraw(picker)
 		end
-		Snacks.picker.pick({
+		local picker = Snacks.picker.pick({
 			title = title(),
 			finder = function()
 				return items
@@ -335,13 +412,14 @@ local function files_picker(state)
 				return { { icon[1], icon[2] }, { item.f.path } }
 			end,
 			preview = function(ctx)
-				if ctx.item.diff == nil then
-					local _, diff = git({ "diff", "--merge-base", state.base, "--", top(ctx.item.f.path) })
-					ctx.item.diff = diff
+				if not pr_diff.files then
+					return ctx.preview:set_lines({ "loading the diff..." })
 				end
-				if ctx.item.diff == "" then
-					return ctx.preview:set_lines({ "no local diff for this file (renamed or not fetched?)" })
+				local diff = pr_diff.files[ctx.item.f.path]
+				if not diff then
+					return ctx.preview:set_lines({ "no diff for this file (binary?)" })
 				end
+				ctx.item.diff = diff
 				return require("snacks.picker.preview").diff(ctx)
 			end,
 			confirm = function(picker, item)
@@ -369,6 +447,11 @@ local function files_picker(state)
 				list = { keys = { ["<Tab>"] = "toggle_viewed_down", ["<S-Tab>"] = "toggle_viewed_up" } },
 			},
 		})
+		load_pr_diff(state, function()
+			if picker and not picker.closed and picker.preview then
+				picker.preview:show(picker, { force = true })
+			end
+		end)
 	end, function()
 		task.fail("couldn't load the file list")
 	end)
