@@ -1308,3 +1308,14 @@ vim.keymap.set({ "n", "x" }, "<leader>ms", suggest, { desc = "Suggest a change (
 vim.keymap.set("n", "<leader>me", "<cmd>RemarkEdit<cr>", { desc = "Edit comment" })
 vim.keymap.set("n", "<leader>mx", "<cmd>RemarkDelete<cr>", { desc = "Delete comment" })
 vim.keymap.set("n", "<leader>mr", toggle_current_viewed, { desc = "Mark file viewed, go to next" })
+vim.keymap.set("n", "<leader>ma", function()
+	local state = read_state()
+	if not state then
+		return notify("not reviewing a PR, start one from <leader>mm", vim.log.levels.WARN)
+	end
+	-- after restarting nvim, put gitsigns back on the PR base, as the menu does
+	if applied_base ~= state.base then
+		apply_base(state)
+	end
+	files_picker(state)
+end, { desc = "PR files (viewed progress)" })
