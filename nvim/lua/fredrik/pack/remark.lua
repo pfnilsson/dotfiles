@@ -47,9 +47,11 @@ local function run(cmd, cb)
 end
 
 -- Progress for slow steps, as a native progress message: shown in the
--- command line and, in terminals that support it (Ghostty), as a progress bar.
-local function new_task(title)
-	local opts = { kind = "progress", source = "review", title = title, status = "running", percent = 0 }
+-- command line and, in terminals that support it (Ghostty), as a busy
+-- indicator. Steps are counted ("2/5") rather than given made-up percentages.
+local function new_task(title, total)
+	local opts = { kind = "progress", source = "review", title = title, status = "running" }
+	local count = 0
 	local function echo(msg)
 		local ok, id = pcall(vim.api.nvim_echo, { { msg } }, false, opts)
 		if ok then
@@ -58,12 +60,17 @@ local function new_task(title)
 		vim.cmd("redraw")
 	end
 	return {
-		step = function(msg, percent)
-			opts.percent = percent
-			echo(msg .. "...")
+		-- for flows where an optional step turns up, like stashing
+		set_total = function(n)
+			total = n
+		end,
+		step = function(msg)
+			count = count + 1
+			local counter = (total or 1) > 1 and ("%d/%d "):format(count, total) or ""
+			echo(counter .. msg .. "...")
 		end,
 		done = function(msg)
-			opts.status, opts.percent = "success", 100
+			opts.status = "success"
 			echo(msg)
 		end,
 		fail = function(msg)
@@ -374,7 +381,7 @@ end
 
 local function files_picker(state)
 	local task = new_task(("PR #%d files"):format(state.pr))
-	task.step("loading the file list", 40)
+	task.step("loading the file list")
 	load_pr_diff(state, function() end)
 	-- always refetch, to pick up anything marked on the web
 	fetch_files(state, function(list)
@@ -515,7 +522,7 @@ local function start_pr_review(pr)
 	if has_leftovers() then
 		return
 	end
-	local task = new_task(("Review #%d"):format(pr.number))
+	local task = new_task(("Review #%d"):format(pr.number), 5)
 
 	local function checkout(stashed)
 		local _, branch = git({ "branch", "--show-current" })
@@ -539,7 +546,7 @@ local function start_pr_review(pr)
 		-- `gh pr checkout`: that needs the PR branch in origin's fetch refspec,
 		-- which single-branch monorepo clones don't have. Works for forks too.
 		local pr_branch = ("review/%d"):format(pr.number)
-		task.step("fetching the PR", 10)
+		task.step("fetching the PR")
 		run({ "git", "fetch", "origin", ("+refs/pull/%d/head:refs/heads/%s"):format(pr.number, pr_branch) }, function(out)
 			if out.code ~= 0 then
 				return fail("fetching the PR", out)
@@ -549,14 +556,14 @@ local function start_pr_review(pr)
 			git({ "config", ("branch.%s.merge"):format(pr_branch), ("refs/pull/%d/head"):format(pr.number) })
 			-- mark it, so cleanup only ever offers branches made for reviews
 			git({ "config", ("branch.%s.remarkReview"):format(pr_branch), "true" })
-			task.step("switching to " .. pr_branch, 35)
+			task.step("switching to " .. pr_branch)
 			run({ "git", "switch", pr_branch }, function(switched)
 				if switched.code ~= 0 then
 					return fail("switching to " .. pr_branch, switched)
 				end
 				local _, pr_head = git({ "rev-parse", "HEAD" })
 				state.branch, state.head = pr_branch, pr_head
-				task.step("looking up the PR", 65)
+				task.step("looking up the PR")
 				run({ "gh", "pr", "view", tostring(pr.number), "--json", "baseRefName,id" }, function(view)
 					local ok, info = pcall(vim.json.decode, view.stdout or "")
 					info = view.code == 0 and ok and info or {}
@@ -565,7 +572,7 @@ local function start_pr_review(pr)
 					state.base = "origin/" .. base_branch
 					-- explicit refspec, so origin/<base> exists even if it isn't fetched normally
 					local refspec = ("+refs/heads/%s:refs/remotes/origin/%s"):format(base_branch, base_branch)
-					task.step("fetching " .. state.base, 80)
+					task.step("fetching " .. state.base)
 					run({ "git", "fetch", "origin", refspec }, function()
 						write_state(state)
 						vim.cmd("checktime")
@@ -580,14 +587,15 @@ local function start_pr_review(pr)
 		end)
 	end
 
-	task.step("checking for local changes", 2)
+	task.step("checking for local changes")
 	run({ "git", "status", "--porcelain", "--untracked-files=no" }, function(status)
 		if status.code ~= 0 or vim.trim(status.stdout or "") == "" then
 			return checkout(nil)
 		end
 		local message = ("remark: before reviewing PR #%d"):format(pr.number)
 		confirm("You have local changes", "Stash them and continue", function()
-			task.step("stashing your changes", 5)
+			task.set_total(6)
+			task.step("stashing your changes")
 			run({ "git", "stash", "push", "-m", message }, function(out)
 				if out.code ~= 0 then
 					task.fail("stash failed")
@@ -615,8 +623,8 @@ end
 local function finish_pr_review(state)
 	local prompt = ("Finish reviewing #%d? Switches back to %s"):format(state.pr, state.return_to)
 	confirm(prompt, "Finish", function()
-		local task = new_task(("Finish #%d"):format(state.pr))
-		task.step("switching back to " .. state.return_to, 20)
+		local task = new_task(("Finish #%d"):format(state.pr), state.stash and 2 or 1)
+		task.step("switching back to " .. state.return_to)
 		local args = state.detached and { "git", "switch", "--detach", state.return_to }
 			or { "git", "switch", state.return_to }
 		run(args, function(out)
@@ -634,7 +642,7 @@ local function finish_pr_review(state)
 			end
 
 			if state.stash then
-				task.step("restoring your stashed changes", 70)
+				task.step("restoring your stashed changes")
 				local ref = stash_ref(state.stash)
 				local popped, perr = false, "couldn't find stash '" .. state.stash .. "'"
 				if ref then
@@ -656,14 +664,14 @@ local function finish_pr_review(state)
 end
 
 local function update_pr(state)
-	local task = new_task(("Update #%d"):format(state.pr))
-	task.step("checking for local edits", 5)
+	local task = new_task(("Update #%d"):format(state.pr), 3)
+	task.step("checking for local edits")
 	run({ "git", "status", "--porcelain", "--untracked-files=no" }, function(status)
 		if status.code ~= 0 or vim.trim(status.stdout or "") ~= "" then
 			task.fail("you have edits on the PR branch")
 			return notify("commit or discard your edits on the PR branch first", vim.log.levels.WARN)
 		end
-		task.step("fetching the PR", 30)
+		task.step("fetching the PR")
 		run({ "git", "fetch", "origin", ("refs/pull/%d/head"):format(state.pr) }, function(out)
 			if out.code ~= 0 then
 				task.fail("fetching the PR failed")
@@ -674,7 +682,7 @@ local function update_pr(state)
 				return task.done(("#%d is up to date"):format(state.pr))
 			end
 			-- the tree is clean and the branch is ours, so a hard reset also covers force-pushes
-			task.step("checking out the new commits", 70)
+			task.step("checking out the new commits")
 			run({ "git", "reset", "--hard", "FETCH_HEAD" }, function(reset)
 				if reset.code ~= 0 then
 					task.fail("checking out the new commits failed")
