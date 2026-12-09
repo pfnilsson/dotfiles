@@ -847,6 +847,204 @@ local function suggest()
 end
 
 ---------------------------------------------------------------------------
+-- Saving comments: remark keeps them in memory only, so they're written to
+-- the worktree's git dir every 30s and on exit, and can be restored after a
+-- restart or crash.
+---------------------------------------------------------------------------
+
+local had_comments = false -- this nvim held comments, so 0 now means cleared
+local last_saved = nil
+-- a save from an earlier session is kept until it's restored or discarded
+local handled_old_save, warned_old_save = false, false
+
+local function saved_path()
+	local ok, dir = git({ "rev-parse", "--absolute-git-dir" })
+	return ok and (dir .. "/remark-comments.json") or nil
+end
+
+local function comment_count()
+	local ok, session = pcall(require, "remark.session")
+	return ok and #session.all() or 0
+end
+
+require("remark").register_exporter("save", function(review)
+	local comments = {}
+	for _, c in ipairs(review.comments) do
+		comments[#comments + 1] = {
+			path = vim.fn.fnamemodify(c.path, ":p"),
+			start_line = c.start_line,
+			end_line = c.end_line,
+			text = c.text,
+			code = c.code,
+		}
+	end
+	local json = vim.json.encode({ saved_at = os.time(), comments = comments })
+	local path = saved_path()
+	if path and json ~= last_saved then
+		vim.fn.writefile({ json }, path)
+		last_saved = json
+	end
+end)
+
+local function read_saved()
+	local path = saved_path()
+	if not path or vim.fn.filereadable(path) == 0 then
+		return nil
+	end
+	local ok, saved = pcall(vim.json.decode, table.concat(vim.fn.readfile(path), "\n"))
+	return ok and saved and saved.comments and #saved.comments > 0 and saved or nil
+end
+
+-- the save from an earlier session, if it hasn't been dealt with yet
+local function old_save()
+	if handled_old_save or last_saved then
+		return nil
+	end
+	return read_saved()
+end
+
+local function save_comments()
+	local count = comment_count()
+	if count > 0 then
+		if old_save() then
+			if not warned_old_save then
+				warned_old_save = true
+				notify(
+					"not saving comments yet: restore or discard the saved ones from last time in <leader>mm first",
+					vim.log.levels.WARN
+				)
+			end
+			return
+		end
+		had_comments = true
+		require("remark").export("save")
+	elseif had_comments then
+		-- cleared, sent and cleared, or finished: nothing left to keep
+		local path = saved_path()
+		if path then
+			os.remove(path)
+		end
+		had_comments, last_saved = false, nil
+	end
+end
+
+-- where a saved comment belongs now: its old lines if the code is unchanged,
+-- else the nearest place the same code appears, else nil
+local function relocate(lines, c)
+	if not c.start_line then
+		return nil
+	end
+	local code = c.code or {}
+	local len = c.end_line - c.start_line + 1
+	local function matches(at)
+		for i = 1, #code do
+			if lines[at + i - 1] ~= code[i] then
+				return false
+			end
+		end
+		return true
+	end
+	if #code == 0 or matches(c.start_line) then
+		return c.start_line, c.end_line
+	end
+	local best
+	for at = 1, #lines - #code + 1 do
+		if matches(at) and (not best or math.abs(at - c.start_line) < math.abs(best - c.start_line)) then
+			best = at
+		end
+	end
+	if best then
+		return best, best + len - 1
+	end
+end
+
+-- recreate one comment by driving remark's comment box, as a user would
+local function recreate(c)
+	if vim.fn.filereadable(c.path) == 0 then
+		return false
+	end
+	local buf = vim.fn.bufadd(c.path)
+	vim.fn.bufload(buf)
+	vim.bo[buf].buflisted = true
+	vim.api.nvim_set_current_buf(buf)
+	local l1, l2 = relocate(vim.api.nvim_buf_get_lines(buf, 0, -1, false), c)
+	local text = c.text
+	if l1 then
+		vim.api.nvim_win_set_cursor(0, { l1, 0 })
+		require("remark").comment({ line1 = l1, line2 = l2 })
+	else
+		if c.start_line then
+			text = ("(was on lines %d-%d, which changed since)\n%s"):format(c.start_line, c.end_line, text)
+		end
+		require("remark").comment({ file = true })
+	end
+	local fbuf, fwin = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+	if not vim.api.nvim_buf_get_name(fbuf):match("^remark://") then
+		return false
+	end
+	-- those lines already have a comment: keep it, add the saved text below
+	local current = vim.api.nvim_buf_get_lines(fbuf, 0, -1, false)
+	local fresh = #current <= 1 and (current[1] or "") == ""
+	local lines = vim.split(text, "\n", { plain = true })
+	if fresh then
+		vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, lines)
+	else
+		table.insert(lines, 1, "")
+		vim.api.nvim_buf_set_lines(fbuf, -1, -1, false, lines)
+	end
+	vim.cmd("silent write")
+	vim.api.nvim_win_close(fwin, true)
+	return true
+end
+
+local function restore_comments(saved)
+	handled_old_save = true
+	local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+	local restored, failed = 0, {}
+	for _, c in ipairs(saved.comments) do
+		if recreate(c) then
+			restored = restored + 1
+		else
+			failed[#failed + 1] = vim.fn.fnamemodify(c.path, ":.") .. ": " .. vim.split(c.text, "\n")[1]
+		end
+		vim.api.nvim_set_current_win(win)
+	end
+	vim.api.nvim_set_current_buf(buf)
+	vim.cmd("stopinsert") -- the comment box starts insert mode
+	save_comments()
+	notify(("restored %d comment(s)"):format(restored))
+	if #failed > 0 then
+		notify("couldn't restore (file gone?):\n" .. table.concat(failed, "\n"), vim.log.levels.WARN)
+	end
+end
+
+local function discard_saved()
+	handled_old_save = true
+	local path = saved_path()
+	if path then
+		os.remove(path)
+	end
+	last_saved = nil
+	notify("discarded the saved comments")
+end
+
+vim.uv.new_timer():start(30000, 30000, vim.schedule_wrap(save_comments))
+vim.api.nvim_create_autocmd("VimLeavePre", { callback = save_comments })
+vim.api.nvim_create_autocmd("VimEnter", {
+	callback = function()
+		vim.defer_fn(function()
+			local saved = old_save()
+			if saved then
+				notify(("%d saved review comment(s) from %s, restore them from <leader>mm"):format(
+					#saved.comments,
+					os.date("%a %H:%M", saved.saved_at)
+				))
+			end
+		end, 500)
+	end,
+})
+
+---------------------------------------------------------------------------
 -- The menu
 ---------------------------------------------------------------------------
 
@@ -860,6 +1058,14 @@ local function menu()
 	local items = {}
 	local function add(label, fn)
 		items[#items + 1] = { label = label, fn = fn }
+	end
+
+	local saved = old_save()
+	if saved then
+		add(("Restore %d saved comment(s) from %s"):format(#saved.comments, os.date("%a %H:%M", saved.saved_at)), function()
+			restore_comments(saved)
+		end)
+		add("Discard saved comments", discard_saved)
 	end
 
 	if state then
