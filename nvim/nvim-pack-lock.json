@@ -126,6 +126,10 @@
       "rev": "aab6caaffd79b8def22ec4320a5344f7c42f58d2",
       "src": "https://github.com/HiPhish/rainbow-delimiters.nvim"
     },
+    "remark.nvim": {
+      "rev": "bd7ac308ee085b983f84b37c00554f37f751de64",
+      "src": "https://github.com/smnatale/remark.nvim"
+    },
     "render-markdown.nvim": {
       "rev": "0fd43fb4b1f073931c4b481f5f3b7cea3749e190",
       "src": "https://github.com/MeanderingProgrammer/render-markdown.nvim"
