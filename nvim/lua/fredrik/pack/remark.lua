@@ -35,6 +35,12 @@ local function git(args)
 	return ok, vim.trim(ok and out.stdout or (out.stderr ~= "" and out.stderr or out.stdout))
 end
 
+-- git reads pathspecs relative to the cwd; these paths are relative to the
+-- repo root, which differ when nvim was opened in a subfolder
+local function top(path)
+	return ":(top)" .. path
+end
+
 -- async command, callback runs on the main loop
 local function run(cmd, cb)
 	vim.system(cmd, { text = true }, vim.schedule_wrap(cb))
@@ -254,7 +260,7 @@ local function open_file(state, file)
 		return notify(file.path .. " is deleted in this PR, its diff is in the file list preview")
 	end
 	vim.cmd.edit(vim.fn.fnameescape(repo_root() .. "/" .. file.path))
-	local _, diff = git({ "diff", "-U0", "--merge-base", state.base, "--", file.path })
+	local _, diff = git({ "diff", "-U0", "--merge-base", state.base, "--", top(file.path) })
 	local line = tonumber(diff:match("@@ %-%d+,?%d* %+(%d+)")) or 1
 	pcall(vim.api.nvim_win_set_cursor, 0, { math.max(line, 1), 0 })
 end
@@ -296,7 +302,7 @@ local function files_picker(state)
 			end,
 			preview = function(ctx)
 				if ctx.item.diff == nil then
-					local _, diff = git({ "diff", "--merge-base", state.base, "--", ctx.item.f.path })
+					local _, diff = git({ "diff", "--merge-base", state.base, "--", top(ctx.item.f.path) })
 					ctx.item.diff = diff
 				end
 				if ctx.item.diff == "" then
@@ -650,7 +656,7 @@ end
 -- new-side line ranges GitHub lets you comment on: the PR's hunks with the
 -- 3 lines of context it shows around them
 local function commentable(state, path)
-	local _, diff = git({ "diff", "-U3", "--merge-base", state.base, "HEAD", "--", path })
+	local _, diff = git({ "diff", "-U3", "--merge-base", state.base, "HEAD", "--", top(path) })
 	local ranges = {}
 	for start, count in diff:gmatch("\n@@ %-%d+,?%d* %+(%d+),?(%d*) @@") do
 		start, count = tonumber(start), tonumber(count ~= "" and count or "1")
@@ -697,6 +703,7 @@ local function take_edits(state, buf, path)
 		else
 			block = { l1 = 1, l2 = 1, code = vim.list_extend(vim.list_slice(added), { old[1] }) }
 		end
+		block.replaced = vim.list_slice(old, block.l1, block.l2)
 		block.buf, block.path = buf, path
 		block.inline = inside(ranges, block.l1, block.l2)
 		blocks[#blocks + 1] = block
@@ -721,6 +728,8 @@ end
 -- Opens a comment box per block, prefilled with its suggestion and the
 -- cursor on the first line for a note. Closing the box without saving still
 -- keeps the suggestion, just without a note.
+local suggest_ns = vim.api.nvim_create_namespace("fredrik_review_suggest")
+
 local function ask_notes(blocks, done)
 	local i = 0
 	local function next_block()
@@ -749,13 +758,30 @@ local function ask_notes(blocks, done)
 			table.insert(body, 1, "")
 			vim.api.nvim_buf_set_lines(fbuf, -1, -1, false, body)
 		end
+		-- show what the suggestion replaces under the text, so a removal (an
+		-- empty block) or a long change still reads clearly
+		local preview = {
+			{ { #block.code == 0 and "removes these lines:" or "replaces these lines:", "Comment" } },
+		}
+		for _, line in ipairs(block.replaced) do
+			preview[#preview + 1] = { { "- " .. line, "DiffDelete" } }
+		end
+		local last = vim.api.nvim_buf_line_count(fbuf) - 1
+		vim.api.nvim_buf_set_extmark(fbuf, suggest_ns, last, 0, { virt_lines = preview })
+
 		local where = ("%d/%d  %s:%d"):format(i, #blocks, block.path, block.l1)
+		if #block.code == 0 then
+			where = where .. ("  (removes %d line%s)"):format(#block.replaced, #block.replaced == 1 and "" or "s")
+		end
 		vim.api.nvim_win_set_config(fwin, { title = " Note for suggestion " .. where .. " ", title_pos = "center" })
 		vim.api.nvim_create_autocmd("WinClosed", {
 			pattern = tostring(fwin),
 			once = true,
 			callback = function()
 				vim.schedule(function()
+					if vim.api.nvim_buf_is_valid(fbuf) then
+						vim.api.nvim_buf_clear_namespace(fbuf, suggest_ns, 0, -1)
+					end
 					if vim.api.nvim_buf_is_valid(fbuf) and vim.bo[fbuf].modified then
 						vim.api.nvim_buf_call(fbuf, function()
 							vim.cmd("silent write")
