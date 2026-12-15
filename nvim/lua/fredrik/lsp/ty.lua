@@ -60,7 +60,7 @@ function M.setup(capabilities)
 					},
 
 					rules = {
-						["unresolved-import"] = "error",
+						["import-not-found"] = "error",
 						["possibly-unresolved-reference"] = "warn",
 						["unresolved-reference"] = "warn",
 					},
