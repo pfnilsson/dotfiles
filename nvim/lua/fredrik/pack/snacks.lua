@@ -128,20 +128,9 @@ end, { desc = "Keymaps" })
 vim.keymap.set("n", "<leader>rr", function()
 	Snacks.picker.resume()
 end, { desc = "Resume last Snacks picker" })
-vim.keymap.set("n", "<leader><space>", function()
-	Snacks.picker.files({
-		finder = "files",
-		format = "file",
-		show_empty = true,
-		supports_live = true,
-	})
-end, { desc = "Find Files" })
 vim.keymap.set("n", "<leader>gd", function()
 	Snacks.picker.git_diff()
 end, { desc = "Git Diff (Hunks)" })
-vim.keymap.set("n", "<leader>/", function()
-	Snacks.picker.grep()
-end, { desc = "Grep" })
 vim.keymap.set("n", "<leader>b", function()
 	Snacks.picker.buffers({
 		finder = "buffers",
