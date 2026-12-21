@@ -56,14 +56,15 @@ vim.diagnostic.config({
 	update_in_insert = false,
 })
 
--- Neovim leaves the cursor line's virtual lines up in insert mode until the
--- first change, so hide them as soon as insert starts and redraw on leaving.
--- Signs, underlines and the inline text on other lines stay put.
+-- Neovim leaves diagnostic messages up in insert mode until the first change,
+-- so hide all of them (inline text and virtual lines) as soon as insert starts
+-- and redraw on leaving. Signs and underlines stay put.
 local diagnostic_insert = vim.api.nvim_create_augroup("DiagnosticInsert", { clear = true })
 vim.api.nvim_create_autocmd("InsertEnter", {
 	group = diagnostic_insert,
 	callback = function(args)
 		for ns in pairs(vim.diagnostic.get_namespaces()) do
+			vim.diagnostic.handlers.virtual_text.hide(ns, args.buf)
 			vim.diagnostic.handlers.virtual_lines.hide(ns, args.buf)
 		end
 	end,
