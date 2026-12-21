@@ -279,21 +279,26 @@ vim.keymap.set("x", "<leader>S", function()
 	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(string.rep("<left>", 12), true, false, true), "n", false)
 end, { desc = "Repo wide replace: use visual selection as search, confirm each match" })
 
--- <leader>ce to copy :messages to system clipboard. If a diagnostic popup is open, copy its content instead.
+-- <leader>ce to copy the diagnostics on the cursor line to the system clipboard,
+-- or the full :messages history if the line has none.
 vim.keymap.set("n", "<leader>ce", function()
-	local diag_lines = {}
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		local ok, config = pcall(vim.api.nvim_win_get_config, win)
-		if ok and config.relative and config.relative ~= "" then
-			local buf = vim.api.nvim_win_get_buf(win)
-			diag_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-			break
-		end
-	end
+	local lnum = vim.api.nvim_win_get_cursor(0)[1] - 1
+	local diagnostics = vim.diagnostic.get(0, { lnum = lnum })
 
-	if #diag_lines > 0 then
-		vim.fn.setreg("+", table.concat(diag_lines, "\n"))
-		vim.notify("Copied diagnostic window", vim.log.levels.INFO)
+	if #diagnostics > 0 then
+		table.sort(diagnostics, function(a, b)
+			return a.col < b.col
+		end)
+		local messages = {}
+		for _, d in ipairs(diagnostics) do
+			-- same "code: message" text the virtual lines show
+			table.insert(messages, d.code and string.format("%s: %s", d.code, d.message) or d.message)
+		end
+		vim.fn.setreg("+", table.concat(messages, "\n"))
+		vim.notify(
+			string.format("Copied %d diagnostic%s", #diagnostics, #diagnostics == 1 and "" or "s"),
+			vim.log.levels.INFO
+		)
 		return
 	end
 
@@ -302,7 +307,7 @@ vim.keymap.set("n", "<leader>ce", function()
 end, {
 	noremap = true,
 	silent = true,
-	desc = "Copy diagnostic popup or full messages log",
+	desc = "Copy cursor-line diagnostics or full messages log",
 })
 
 -- Keep visual selection when indenting in visual mode
