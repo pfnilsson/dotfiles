@@ -46,9 +46,10 @@ vim.opt.laststatus = 3
 vim.opt.ignorecase = true
 vim.opt.smartcase = true
 
--- show the full diagnostic below the cursor line only
+-- short inline diagnostics on every other line; the cursor line swaps to the
+-- full message drawn below it (current_line = false needs nvim 0.12+)
 vim.diagnostic.config({
-	virtual_text = false,
+	virtual_text = { current_line = false },
 	virtual_lines = { current_line = true },
 	signs = true,
 	underline = true,
