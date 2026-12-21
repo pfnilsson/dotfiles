@@ -46,9 +46,10 @@ vim.opt.laststatus = 3
 vim.opt.ignorecase = true
 vim.opt.smartcase = true
 
--- enable virtual text for diagnostics
+-- show the full diagnostic below the cursor line only
 vim.diagnostic.config({
-	virtual_text = true,
+	virtual_text = false,
+	virtual_lines = { current_line = true },
 	signs = true,
 	underline = true,
 	update_in_insert = false,
