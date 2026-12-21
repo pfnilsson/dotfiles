@@ -17,54 +17,58 @@ vim.keymap.set("o", "<Space>", "<Nop>", opts)
 
 -- Diagnostic navigation
 
+local function show_float(_, bufnr)
+	vim.diagnostic.open_float({ bufnr = bufnr, scope = "cursor", focus = false })
+end
+
 -- Go to previous diagnostic
 vim.keymap.set("n", "ÅD", function()
-	vim.diagnostic.jump({ count = -1, float = true })
+	vim.diagnostic.jump({ count = -1, on_jump = show_float })
 end, { desc = "Go to previous diagnostic" })
 
 -- Go to next diagnostic
 vim.keymap.set("n", "åd", function()
-	vim.diagnostic.jump({ count = 1, float = true })
+	vim.diagnostic.jump({ count = 1, on_jump = show_float })
 end, { desc = "Go to next diagnostic" })
 
 -- Go to previous error
 vim.keymap.set("n", "ÅE", function()
-	vim.diagnostic.jump({ count = -1, float = true, severity = vim.diagnostic.severity.ERROR })
+	vim.diagnostic.jump({ count = -1, on_jump = show_float, severity = vim.diagnostic.severity.ERROR })
 end, { desc = "Go to previous error" })
 
 -- Go to next error
 vim.keymap.set("n", "åe", function()
-	vim.diagnostic.jump({ count = 1, float = true, severity = vim.diagnostic.severity.ERROR })
+	vim.diagnostic.jump({ count = 1, on_jump = show_float, severity = vim.diagnostic.severity.ERROR })
 end, { desc = "Go to next error" })
 
 -- Go to previous warning
 vim.keymap.set("n", "ÅW", function()
-	vim.diagnostic.jump({ count = -1, float = true, severity = vim.diagnostic.severity.WARN })
+	vim.diagnostic.jump({ count = -1, on_jump = show_float, severity = vim.diagnostic.severity.WARN })
 end, { desc = "Go to previous warning" })
 
 -- Go to next warning
 vim.keymap.set("n", "åw", function()
-	vim.diagnostic.jump({ count = 1, float = true, severity = vim.diagnostic.severity.WARN })
+	vim.diagnostic.jump({ count = 1, on_jump = show_float, severity = vim.diagnostic.severity.WARN })
 end, { desc = "Go to next warning" })
 
 -- Go to previous hint
 vim.keymap.set("n", "ÅH", function()
-	vim.diagnostic.jump({ count = -1, float = true, severity = vim.diagnostic.severity.HINT })
+	vim.diagnostic.jump({ count = -1, on_jump = show_float, severity = vim.diagnostic.severity.HINT })
 end, { desc = "Go to previous hint" })
 
 -- Go to next hint
 vim.keymap.set("n", "åh", function()
-	vim.diagnostic.jump({ count = 1, float = true, severity = vim.diagnostic.severity.HINT })
+	vim.diagnostic.jump({ count = 1, on_jump = show_float, severity = vim.diagnostic.severity.HINT })
 end, { desc = "Go to next hint" })
 
 -- Go to previous information
 vim.keymap.set("n", "ÅI", function()
-	vim.diagnostic.jump({ count = -1, float = true, severity = vim.diagnostic.severity.INFO })
+	vim.diagnostic.jump({ count = -1, on_jump = show_float, severity = vim.diagnostic.severity.INFO })
 end, { desc = "Go to previous information" })
 
 -- Go to next information
 vim.keymap.set("n", "åi", function()
-	vim.diagnostic.jump({ count = 1, float = true, severity = vim.diagnostic.severity.INFO })
+	vim.diagnostic.jump({ count = 1, on_jump = show_float, severity = vim.diagnostic.severity.INFO })
 end, { desc = "Go to next information" })
 
 -- Go to next blank line
