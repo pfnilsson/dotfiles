@@ -1,6 +1,4 @@
--- git root -> whether `nvim.largeRepo` is set. Cached for the session, so
--- restart nvim after changing it.
-local large_repo = {}
+local large_repo = require("fredrik.core.large_repo")
 
 require("snacks").setup({
 	input = { enable = true },
@@ -90,15 +88,7 @@ require("snacks").setup({
 				config = function(opts)
 					local cwd = opts.cwd or vim.fn.getcwd(0)
 					local root = Snacks.git.get_root(cwd) or cwd
-					if large_repo[root] == nil then
-						local out = vim.system(
-							{ "git", "-C", root, "config", "--type=bool", "nvim.largeRepo" },
-							{ text = true }
-						)
-							:wait()
-						large_repo[root] = vim.trim(out.stdout or "") == "true"
-					end
-					if large_repo[root] then
+					if large_repo.is_large(root) then
 						opts.cmd_args = { "--untracked-files=normal" }
 					end
 				end,
