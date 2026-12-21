@@ -84,4 +84,60 @@ if [[ -f "$SCRIPT_DIR/rectangle/RectangleSettings.plist" ]]; then
   fi
 fi
 
+# Spotlight must not index ~/Projects (macOS only).
+check_spotlight_excludes_projects() {
+  local dir="$HOME/Projects"
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
+  [[ -d "$dir" ]] || return 0
+  command -v mdfind >/dev/null 2>&1 || return 0
+
+  # Nothing to do if Spotlight is off for the whole volume.
+  if mdutil -s "$dir" 2>/dev/null | grep -qi "indexing disabled"; then
+    echo "✓ Spotlight: indexing disabled for the volume"
+    return 0
+  fi
+
+  # Ask the index itself: look up sampled files by exact name and see whether
+  # Spotlight returns their path. (`mdfind -count "kMDItemFSName == '*'"` always
+  # returns 0, and `mdls` reads attributes straight from disk even for files
+  # that are not indexed, so neither works as the signal.)
+  local -a sample
+  sample=("${(@f)$(find "$dir" -maxdepth 4 -type f -not -path '*/.*' -not -name '*"*' 2>/dev/null | head -30)}")
+  [[ -n "${sample[1]:-}" ]] || return 0
+
+  local indexed=0 f
+  for f in "${sample[@]}"; do
+    if mdfind -onlyin "$dir" "kMDItemFSName == \"${f:t}\"" 2>/dev/null | grep -Fxq "$f"; then
+      indexed=$((indexed + 1))
+    fi
+  done
+  if [[ "$indexed" -eq 0 ]]; then
+    echo "✓ Spotlight: ~/Projects is excluded"
+    return 0
+  fi
+
+  local red="" yellow="" bold="" reset=""
+  if [[ -t 1 ]]; then
+    red=$'\e[1;97;41m'; yellow=$'\e[1;33m'; bold=$'\e[1m'; reset=$'\e[0m'
+  fi
+  echo
+  echo "${red} ✗ SPOTLIGHT IS INDEXING ~/Projects ${reset}  (${indexed} of ${#sample} sampled files are indexed)"
+  echo "${yellow}  This burns ~55% of a CPU core around the clock on the monorepo worktrees.${reset}"
+  echo "${bold}  Fix (one-time, manual):${reset}"
+  echo "    System Settings → Spotlight → Search Privacy → ${bold}+${reset} → add ${bold}~/Projects${reset}"
+  echo "  Then re-run this script; it should print '✓ Spotlight: ~/Projects is excluded'."
+  echo
+  SPOTLIGHT_WARNING=1
+}
+
+SPOTLIGHT_WARNING=0
+check_spotlight_excludes_projects || true
+
 echo "All done ✅"
+if [[ "$SPOTLIGHT_WARNING" == "1" ]]; then
+  if [[ -t 1 ]]; then
+    echo $'\e[1;33m⚠︎  Spotlight still indexes ~/Projects — see the warning above.\e[0m'
+  else
+    echo "⚠︎  Spotlight still indexes ~/Projects — see the warning above."
+  fi
+fi
