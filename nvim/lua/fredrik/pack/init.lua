@@ -12,6 +12,13 @@ vim.api.nvim_create_autocmd("PackChanged", {
 			end
 			vim.cmd("TSUpdate")
 		end
+		if name == "fff" and (kind == "install" or kind == "update") then
+			if not ev.data.active then
+				vim.cmd.packadd("fff")
+			end
+			-- Prebuilt binary, falling back to a local cargo build
+			require("fff.download").download_or_build_binary()
+		end
 	end,
 })
 
@@ -51,6 +58,7 @@ vim.pack.add({
 	"https://github.com/echasnovski/mini.ai",
 
 	-- Navigation
+	"https://github.com/dmtrKovalenko/fff",
 	{ src = "https://github.com/ThePrimeagen/harpoon", version = "harpoon2" },
 
 	-- Formatting & linting
@@ -82,6 +90,7 @@ vim.pack.add({
 -- Configure plugins (order matters: dependencies first)
 require("fredrik.pack.colorscheme")
 require("fredrik.pack.snacks")
+require("fredrik.pack.fff")
 require("fredrik.pack.treesitter")
 require("fredrik.pack.blink")
 require("fredrik.pack.lsp")
