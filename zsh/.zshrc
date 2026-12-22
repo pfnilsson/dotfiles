@@ -58,6 +58,9 @@ zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
 zstyle ':completion:*' menu no
 zstyle ':fzf-tab:complete:cd:*' fzf-preview 'ls --color $realpath'
 
+# Allow # comments in interactive commands, e.g. when pasting from Claude
+setopt interactive_comments
+
 # History
 HISTSIZE=5000
 HISTFILE=~/.zsh_history
