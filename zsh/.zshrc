@@ -27,8 +27,8 @@ function zvm_after_init() {
     # Fuzzy find integration (must be loaded after zsh-vi-mode)
     eval "$(fzf --zsh)"
 
-    # Ctrl+Y to accept autosuggestions (must be set after zsh-vi-mode loads)
-    bindkey '^Y' autosuggest-accept
+    # Ctrl+U to accept autosuggestions (must be set after zsh-vi-mode loads)
+    bindkey '^U' autosuggest-accept
 
     # Open command in editor
     autoload -Uz edit-command-line
