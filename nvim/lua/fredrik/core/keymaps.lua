@@ -145,36 +145,46 @@ vim.keymap.set("n", "N", "Nzzzv")
 -- <leader>D delete into void registry
 vim.keymap.set({ "n", "v" }, "<leader>D", '"_d')
 
--- <leader>y/Y to yank to system clipboard
-vim.keymap.set({ "n", "v" }, "<leader>y", [["+y]])
-vim.keymap.set("n", "<leader>Y", [["+y$]])
+-- y/Y/p/P use the system clipboard unless a register is given explicitly
+-- (so "ayy still yanks into register a). d/c/x keep using vim's own register,
+-- which means deletes never overwrite the system clipboard.
+local function clipboard(keys)
+	return function()
+		return (vim.v.register == '"' and '"+' or "") .. keys
+	end
+end
+vim.keymap.set({ "n", "x" }, "y", clipboard("y"), { expr = true })
+vim.keymap.set("n", "Y", clipboard("y$"), { expr = true })
+vim.keymap.set({ "n", "x" }, "p", clipboard("p"), { expr = true })
+vim.keymap.set({ "n", "x" }, "P", clipboard("P"), { expr = true })
 
--- <leader>C to copy from neovim clipboard to system clipboard
+-- <leader>y/Y to yank to vim's register only (skips the system clipboard)
+vim.keymap.set({ "n", "x" }, "<leader>y", "y")
+vim.keymap.set("n", "<leader>Y", "y$")
+
+-- <leader>p/P to paste from vim's register (last yank or delete)
+vim.keymap.set({ "n", "x" }, "<leader>p", "p")
+vim.keymap.set("n", "<leader>P", "]p")
+
+-- Paste vim's register over highlight without losing its value
+vim.keymap.set("x", "<leader>P", [["_dP]])
+
+-- <leader>C to copy from neovim register to system clipboard
 vim.keymap.set("n", "<leader>C", function()
 	vim.fn.setreg("+", vim.fn.getreg('"'))
 end, { noremap = true, silent = true })
 
--- <leader>p/P to paste from system clipboard
-vim.keymap.set({ "n", "x" }, "<leader>p", [["+p]])
-vim.keymap.set("n", "<leader>P", '"+]p')
+-- <leader>ay to yank entire buffer to system clipboard
+vim.keymap.set("n", "<leader>ay", ":%yank +<CR>", { noremap = true, silent = true })
 
--- Paste over highlight without losing current clipboard value
-vim.keymap.set("x", "<leader>P", [["_dP]])
+-- <leader>aY to yank entire buffer to vim's register
+vim.keymap.set("n", "<leader>aY", ":%yank<CR>", { noremap = true, silent = true })
 
--- Remap Y to y$
-vim.keymap.set("n", "Y", "y$", { noremap = true, silent = true })
+-- <leader>ap to paste over entire buffer from system clipboard
+vim.keymap.set("n", "<leader>ap", ":%delete _<CR>:0put +<CR>", { noremap = true, silent = true })
 
--- <leader>ay to yank entire buffer
-vim.keymap.set("n", "<leader>ay", ":%yank<CR>", { noremap = true, silent = true })
-
--- <leader>aY to yank entire buffer to system clipboard
-vim.keymap.set("n", "<leader>aY", ":%yank +<CR>", { noremap = true, silent = true })
-
--- <leader>ap to paste over entire buffer
-vim.keymap.set("n", "<leader>ap", ':%delete _<CR>:0put "<CR>', { noremap = true, silent = true })
-
--- <leader>aP to paste over entire buffer from system clipboard
-vim.keymap.set("n", "<leader>aP", ":%delete _<CR>:0put +<CR>", { noremap = true, silent = true })
+-- <leader>aP to paste over entire buffer from vim's register
+vim.keymap.set("n", "<leader>aP", ':%delete _<CR>:0put "<CR>', { noremap = true, silent = true })
 
 -- <leader>av to select entire buffer
 vim.keymap.set("n", "<leader>av", "ggVG", { noremap = true, silent = true })
