@@ -73,6 +73,17 @@ if [[ -d "$SCRIPT_DIR/monorepo" ]]; then
   echo "✓ monorepo/*"
 fi
 
+# ccyank (used by the nvim and tmux yank bindings); reruns update it
+if command -v cargo >/dev/null 2>&1; then
+  if cargo install --quiet --locked --git https://github.com/pfnilsson/ccyank; then
+    echo "✓ ccyank"
+  else
+    echo "⚠︎ ccyank install failed; yanks from Claude fall back to guessing" >&2
+  fi
+else
+  echo "⚠︎ 'cargo' not found (install Rust via https://rustup.rs); skipping ccyank" >&2
+fi
+
 # Rectangle settings (macOS) -> com.knollsoft.Rectangle
 if [[ -f "$SCRIPT_DIR/rectangle/RectangleSettings.plist" ]]; then
   if command -v defaults >/dev/null 2>&1; then

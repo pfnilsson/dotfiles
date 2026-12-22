@@ -140,7 +140,11 @@ if ! command -v tree-sitter >/dev/null; then
     cargo install tree-sitter-cli
 fi
 
-# --- 12) Copy dotfiles ---
+# --- 12) Install ccyank (used by the nvim and tmux yank bindings); reruns update it
+echo "Installing ccyank..."
+cargo install --locked --git https://github.com/pfnilsson/ccyank
+
+# --- 13) Copy dotfiles ---
 echo "Copying dotfiles..."
 
 copy_item "$DOTFILES_DIR/git/ignore" "$HOME/.config/git/ignore"
