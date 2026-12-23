@@ -1,9 +1,21 @@
+-- Tells language servers about files changed outside Neovim (agents, git, codegen) on Linux.
+--
+-- Neovim doesn't offer file watching to servers on Linux, and its own backends miss files in directories that
+-- are created, moved or replaced in one go. So this keeps an index of every directory under a client's root,
+-- each with its own inotify watch, and rescans a directory whenever it (re)appears.
 local M = {}
 
 local uv = vim.uv
 
-local roots = {}
-local client_root = {}
+local CREATED, CHANGED, DELETED = 1, 2, 3 -- lsp.FileChangeType
+local SLICE_NS = 10 * 1e6 -- work at most this long before letting the editor breathe
+-- The kernel queues 16384 inotify events by default and drops the rest, which libuv doesn't tell us about. After
+-- this many events in one go (e.g. switching branches in a big repo), look for changes that were missed.
+local BURST_EVENTS = 4000
+
+local roots = {} -- root_dir -> state
+local orphans = {} -- bufnr -> names of the clients detached when the buffer's file disappeared
+local warned_no_map = {} -- client name -> true
 
 local DEFAULT_IGNORED_DIRS = {
 	[".git"] = true,
@@ -89,15 +101,6 @@ local function set_add(set, items)
 	end
 end
 
-local function merge_allow(dst, src)
-	for k, _ in pairs(src.ext) do
-		dst.ext[k] = true
-	end
-	for k, _ in pairs(src.name) do
-		dst.name[k] = true
-	end
-end
-
 local function is_ignored_dirname(name, ignored_extra)
 	if DEFAULT_IGNORED_DIRS[name] then
 		return true
@@ -124,28 +127,29 @@ local function should_track_path(path, allow)
 	return false
 end
 
-local function client_supports_watched_files(client)
-	if client and client.supports_method then
-		return client:supports_method("workspace/didChangeWatchedFiles")
-	end
-	return false
-end
-
-local function warn_once_watch_fail(st, msg)
+local function warn_watch_failed(st, dir, err)
 	if st.warned_watch_fail then
 		return
 	end
 	st.warned_watch_fail = true
-	vim.notify(msg, vim.log.levels.WARN)
+	vim.schedule(function()
+		vim.notify(
+			(
+				"[lsp-external-watch] Failed to watch %s: %s\n"
+				.. "Language servers will miss external changes there. If this is ENOSPC, raise the inotify limit:\n"
+				.. "  sudo sysctl -w fs.inotify.max_user_watches=524288"
+			):format(dir, err),
+			vim.log.levels.WARN
+		)
+	end)
 end
 
-local function warn_no_map_once(st, client)
+local function warn_no_map_once(client)
 	local name = client.name or ("client#" .. tostring(client.id))
-	st.warned_no_map[name] = st.warned_no_map[name] or false
-	if st.warned_no_map[name] then
+	if warned_no_map[name] then
 		return
 	end
-	st.warned_no_map[name] = true
+	warned_no_map[name] = true
 
 	local fts = (client.config and client.config.filetypes) or {}
 	local ft_str = (#fts > 0) and table.concat(fts, ", ") or "(none)"
@@ -160,87 +164,7 @@ local function warn_no_map_once(st, client)
 	)
 end
 
-local function notify_clients(st, changes)
-	for client_id, _ in pairs(st.clients) do
-		local client = vim.lsp.get_client_by_id(client_id)
-		if client and client_supports_watched_files(client) then
-			client:notify("workspace/didChangeWatchedFiles", { changes = changes })
-		end
-	end
-end
-
-local function ensure_timer(st, debounce_ms)
-	if st.timer then
-		return
-	end
-
-	st.debounce_ms = debounce_ms
-	st.timer = uv.new_timer()
-	if not st.timer then
-		warn_once_watch_fail(st, "[lsp-external-watch] Failed to create timer (uv.new_timer returned nil).")
-		return
-	end
-
-	st.flush = vim.schedule_wrap(function()
-		local pending = st.pending
-		st.pending = {}
-
-		if vim.tbl_isempty(pending) then
-			return
-		end
-
-		local changes = {}
-		for path, _ in pairs(pending) do
-			local stat = uv.fs_stat(path)
-			-- LSP change type: 1=Created, 2=Changed, 3=Deleted
-			-- We don't maintain historical state; treat present as Changed, missing as Deleted.
-			local typ = stat and 2 or 3
-			changes[#changes + 1] = { uri = vim.uri_from_fname(path), type = typ }
-		end
-
-		if #changes > 0 then
-			vim.cmd("checktime")
-			notify_clients(st, changes)
-		end
-	end)
-end
-
-local function queue_change(st, path)
-	-- If timer couldn't be created, don't error; just drop notifications.
-	if not st.timer then
-		return
-	end
-	st.pending[path] = true
-	st.timer:stop()
-	st.timer:start(st.debounce_ms, 0, st.flush)
-end
-
-local function maybe_start_watchers(st, root_dir, ignored_extra)
-	if st.watching_started then
-		return
-	end
-	if not st.timer then
-		-- Can't debounce/flush safely; don't start watchers.
-		return
-	end
-	if vim.tbl_isempty(st.allow.ext) and vim.tbl_isempty(st.allow.name) then
-		return
-	end
-
-	st.watching_started = true
-	M._walk_and_watch(st, root_dir, ignored_extra)
-
-	-- One-time message that external watching is active for this root.
-	if not st.watching_announced then
-		st.watching_announced = true
-		vim.notify(
-			("[lsp-external-watch] Enabled external change watching for %s"):format(root_dir),
-			vim.log.levels.INFO
-		)
-	end
-end
-
-local function compute_allow_for_client(st, client)
+local function compute_allow_for_client(client)
 	local allow = { ext = {}, name = {} }
 
 	local fts = (client.config and client.config.filetypes) or {}
@@ -253,90 +177,182 @@ local function compute_allow_for_client(st, client)
 	end
 
 	if vim.tbl_isempty(allow.ext) and vim.tbl_isempty(allow.name) then
-		warn_no_map_once(st, client)
+		warn_no_map_once(client)
 	end
 
 	return allow
 end
 
-local function watch_dir(st, dir, ignored_extra)
-	if st.watchers[dir] then
-		return
+-- Record a change, folding it into one already waiting for the same path.
+local function mark(st, path, typ)
+	local prev = st.changes[path]
+	if prev == CREATED and typ == CHANGED then
+		typ = CREATED
+	elseif prev == DELETED and typ == CREATED then
+		typ = CHANGED
 	end
-
-	local h = uv.new_fs_event()
-	if not h then
-		warn_once_watch_fail(
-			st,
-			"[lsp-external-watch] Failed to create fs_event handle (uv.new_fs_event returned nil)."
-		)
-		return
-	end
-
-	local ok, err = pcall(function()
-		h:start(dir, { recursive = false }, function(cb_err, filename, _)
-			if cb_err or not filename then
-				return
-			end
-
-			-- filename is relative to dir
-			if is_ignored_dirname(filename, ignored_extra) then
-				return
-			end
-
-			local full = vim.fs.joinpath(dir, filename)
-
-			-- If a new directory appears, start watching it (and its subdirs).
-			local st_fs = uv.fs_stat(full)
-			if st_fs and st_fs.type == "directory" then
-				local base = vim.fs.basename(full)
-				if not is_ignored_dirname(base, ignored_extra) then
-					M._walk_and_watch(st, full, ignored_extra)
-				end
-				return
-			end
-
-			if should_track_path(full, st.allow) then
-				queue_change(st, full)
-			end
-		end)
-	end)
-
-	if not ok then
-		warn_once_watch_fail(
-			st,
-			(
-				"[lsp-external-watch] Failed to start watcher for %s.\nError: %s\n\n"
-				.. "This often means you hit inotify watch limits. Consider increasing:\n"
-				.. "  fs.inotify.max_user_watches\n"
-				.. "  fs.inotify.max_user_instances\n\n"
-				.. "Example (temporary): sudo sysctl -w fs.inotify.max_user_watches=524288\n"
-			):format(dir, tostring(err))
-		)
-		pcall(function()
-			h:close()
-		end)
-		return
-	end
-
-	st.watchers[dir] = h
+	st.changes[path] = typ
 end
 
-function M._walk_and_watch(st, dir, ignored_extra)
-	watch_dir(st, dir, ignored_extra)
+local function close_handle(entry)
+	if entry.handle and not entry.handle:is_closing() then
+		entry.handle:close()
+	end
+	entry.handle = nil
+end
 
-	local scandir = uv.fs_scandir(dir)
-	if not scandir then
+-- Drop a directory from the index, reporting every file known below it as deleted.
+local function forget_dir(st, dir)
+	local entry = st.dirs[dir]
+	if not entry then
 		return
 	end
+	st.dirs[dir] = nil
+	close_handle(entry)
+	for name, kind in pairs(entry.names) do
+		local path = vim.fs.joinpath(dir, name)
+		if kind == "dir" then
+			forget_dir(st, path)
+		else
+			mark(st, path, DELETED)
+		end
+	end
+end
+
+-- (Re)index one directory and queue its subdirectories. The watch starts before the listing, so nothing
+-- created in between is lost. A directory that was replaced has a new inode, hence always a new watch.
+-- Reports no files as changed, unless given `since`: then those changed at or after that time (0 for all).
+local function scan_dir(st, dir, since)
+	local old = st.dirs[dir]
+	if old then
+		close_handle(old)
+	end
+
+	local entry = { names = {} }
+	local handle, err, errname = uv.new_fs_event()
+	if handle then
+		local ok
+		-- start() reports failure through its return values, it doesn't throw
+		ok, err, errname = handle:start(dir, {}, function(cb_err, filename, events)
+			if not cb_err and filename then
+				st.on_event(vim.fs.joinpath(dir, filename), events.rename)
+			end
+		end)
+		if ok then
+			entry.handle = handle
+		else
+			handle:close()
+		end
+	end
+	if not entry.handle and errname ~= "ENOENT" and errname ~= "ENOTDIR" then
+		warn_watch_failed(st, dir, tostring(err))
+	end
+
+	local listing = uv.fs_scandir(dir)
+	if not listing then
+		close_handle(entry)
+		forget_dir(st, dir)
+		return
+	end
+	st.dirs[dir] = entry
 
 	while true do
-		local name, typ = uv.fs_scandir_next(scandir)
+		local name, typ = uv.fs_scandir_next(listing)
 		if not name then
 			break
 		end
-		if typ == "directory" and not is_ignored_dirname(name, ignored_extra) then
-			M._walk_and_watch(st, vim.fs.joinpath(dir, name), ignored_extra)
+		local path = vim.fs.joinpath(dir, name)
+		if not typ or typ == "unknown" then
+			typ = (uv.fs_lstat(path) or {}).type
+		end
+		local was = old and old.names[name]
+		if typ == "directory" then
+			if not is_ignored_dirname(name, st.ignored_extra) then
+				entry.names[name] = "dir"
+				st.queue[#st.queue + 1] = { dir = path, since = since }
+			end
+		elseif typ then
+			entry.names[name] = "file"
+			if since and was ~= "file" then
+				mark(st, path, CREATED)
+			elseif since then
+				local stat = since > 0 and uv.fs_lstat(path)
+				if not stat or stat.ctime.sec >= since then
+					mark(st, path, CHANGED)
+				end
+			end
+		end
+	end
+
+	for name, was in pairs(old and old.names or {}) do
+		if entry.names[name] ~= was then
+			local path = vim.fs.joinpath(dir, name)
+			if was == "dir" then
+				forget_dir(st, path)
+			elseif not entry.names[name] then
+				mark(st, path, DELETED)
+			end
+		end
+	end
+end
+
+-- Compare a path that had events with what the index knows about it.
+local function resolve(st, path, renamed)
+	local parent = st.dirs[vim.fs.dirname(path)]
+	if not parent then
+		return
+	end
+	local name = vim.fs.basename(path)
+	local was = parent.names[name]
+	local stat = uv.fs_lstat(path)
+
+	if stat and stat.type == "directory" then
+		if is_ignored_dirname(name, st.ignored_extra) then
+			return
+		end
+		if was == "file" then
+			mark(st, path, DELETED)
+		end
+		parent.names[name] = "dir"
+		if renamed or was ~= "dir" then
+			st.queue[#st.queue + 1] = { dir = path, since = 0 }
+		end
+		return
+	end
+
+	if was == "dir" then
+		forget_dir(st, path)
+	end
+	parent.names[name] = stat and "file" or nil
+	if stat then
+		mark(st, path, was == "file" and CHANGED or CREATED)
+	elseif was == "file" then
+		mark(st, path, DELETED)
+	end
+end
+
+-- A buffer whose file is gone stays open in the server, which keeps using its old content over what's on disk
+-- (e.g. gopls reports everything in a renamed file as redeclared), even across a server restart. Detach such
+-- buffers, unless they have unsaved edits, and attach them again if the file comes back.
+local function sync_orphans(changes)
+	for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+		local typ = vim.api.nvim_buf_is_loaded(bufnr) and changes[vim.api.nvim_buf_get_name(bufnr)]
+		if typ == DELETED and not vim.bo[bufnr].modified then
+			for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
+				orphans[bufnr] = orphans[bufnr] or {}
+				orphans[bufnr][client.name] = true
+				vim.lsp.buf_detach_client(bufnr, client.id)
+			end
+		elseif typ and typ ~= DELETED and orphans[bufnr] then
+			local names = orphans[bufnr]
+			orphans[bufnr] = nil
+			local path = vim.api.nvim_buf_get_name(bufnr)
+			for _, client in ipairs(vim.lsp.get_clients()) do
+				local root = client.config.root_dir
+				if names[client.name] and (not root or vim.fs.relpath(root, path)) then
+					vim.lsp.buf_attach_client(bufnr, client.id)
+				end
+			end
 		end
 	end
 end
@@ -346,25 +362,167 @@ local function stop_root(root_dir)
 	if not st then
 		return
 	end
+	roots[root_dir] = nil
+	st.stopped = true
+	st.timer:close()
+	st.catch_up_timer:close()
+	for _, entry in pairs(st.dirs) do
+		close_handle(entry)
+	end
+end
 
-	for _, h in pairs(st.watchers) do
-		pcall(h.stop, h)
-		pcall(h.close, h)
+-- Forget clients that are gone, and stop watching roots that have none left.
+local function prune()
+	for root_dir, st in pairs(roots) do
+		for client_id in pairs(st.clients) do
+			if not vim.lsp.get_client_by_id(client_id) then
+				st.clients[client_id] = nil
+			end
+		end
+		if vim.tbl_isempty(st.clients) then
+			stop_root(root_dir)
+		end
+	end
+end
+
+-- Called from the worker coroutine between units of work: pauses it once its time slice is used up.
+local function breathe(st)
+	if uv.hrtime() - st.slice_started > SLICE_NS then
+		coroutine.yield()
+	end
+end
+
+local function deliver(st)
+	local changes = st.changes
+	st.changes = {}
+	if vim.tbl_isempty(changes) then
+		return
 	end
 
-	if st.timer then
-		st.timer:stop()
-		st.timer:close()
+	-- Reload buffers first: servers trust an open buffer over the file. This throws for deleted files (E211).
+	pcall(vim.cmd.checktime)
+	sync_orphans(changes)
+
+	local events = {} -- client id -> lsp.FileEvent[]
+	for path, typ in pairs(changes) do
+		local event
+		for client_id, allow in pairs(st.clients) do
+			if should_track_path(path, allow) then
+				event = event or { uri = vim.uri_from_fname(path), type = typ }
+				events[client_id] = events[client_id] or {}
+				table.insert(events[client_id], event)
+			end
+		end
+		breathe(st)
 	end
 
-	-- Clear any client->root mappings for this root
-	for cid, rd in pairs(client_root) do
-		if rd == root_dir then
-			client_root[cid] = nil
+	for client_id, client_events in pairs(events) do
+		local client = vim.lsp.get_client_by_id(client_id)
+		if client then
+			-- Don't gate this on client:supports_method(): that's only true once the server has registered
+			-- watchers, which Neovim tells servers not to do on Linux.
+			client:notify("workspace/didChangeWatchedFiles", { changes = client_events })
+		end
+	end
+	prune()
+end
+
+-- Work through the queue, then send what was found.
+local function work(st)
+	while #st.queue > 0 or not vim.tbl_isempty(st.changes) do
+		while #st.queue > 0 do
+			local item = table.remove(st.queue)
+			if item.dir then
+				scan_dir(st, item.dir, item.since)
+			else
+				resolve(st, item.path, item.renamed)
+			end
+			breathe(st)
+		end
+		deliver(st)
+	end
+end
+
+local function resume_worker(st)
+	if st.stopped then
+		return
+	end
+	st.slice_started = uv.hrtime()
+	local ok, err = coroutine.resume(st.worker, st)
+	if ok and coroutine.status(st.worker) == "suspended" then
+		vim.defer_fn(function()
+			resume_worker(st)
+		end, 1)
+		return
+	end
+	st.worker = nil
+	if not ok then
+		error(err, 0)
+	end
+end
+
+local function start_worker(st)
+	if not st.worker then
+		st.worker = coroutine.create(work)
+		resume_worker(st)
+	end
+end
+
+local function start_root(root_dir, debounce_ms, ignored_extra)
+	local st = {
+		clients = {}, -- client id -> allow-list
+		dirs = {}, -- dir -> { handle, names = { [name] = "file" | "dir" } }
+		queue = {}, -- { dir, since } to scan, or { path, renamed } to resolve
+		pending = {}, -- path with events -> whether any was a create/delete/move
+		events = 0, -- number of events since the last flush
+		changes = {}, -- path -> lsp.FileChangeType, waiting to be sent
+		ignored_extra = ignored_extra,
+		timer = assert(uv.new_timer()),
+		catch_up_timer = assert(uv.new_timer()),
+	}
+	roots[root_dir] = st
+
+	local catch_up = vim.schedule_wrap(function()
+		if st.stopped then
+			return
+		end
+		st.queue[#st.queue + 1] = { dir = root_dir, since = st.burst_since }
+		st.burst_since = nil
+		start_worker(st)
+	end)
+
+	local flush = vim.schedule_wrap(function()
+		if st.stopped then
+			return
+		end
+		if st.events >= BURST_EVENTS then
+			st.burst_since = st.burst_since or os.time() - 5
+			st.catch_up_timer:start(1000, 0, catch_up) -- restarted until the burst is over
+		end
+		st.events = 0
+		local pending = st.pending
+		st.pending = {}
+		for path, renamed in pairs(pending) do
+			st.queue[#st.queue + 1] = { path = path, renamed = renamed }
+		end
+		start_worker(st)
+	end)
+
+	st.on_event = function(path, renamed)
+		if st.stopped then
+			return
+		end
+		st.events = st.events + 1
+		st.pending[path] = st.pending[path] or renamed or false
+		-- Not restarted on every event, or a steady stream of changes would postpone the flush forever
+		if not st.timer:is_active() then
+			st.timer:start(debounce_ms, 0, flush)
 		end
 	end
 
-	roots[root_dir] = nil
+	st.queue[1] = { dir = root_dir }
+	start_worker(st)
+	return st
 end
 
 function M.setup(opts)
@@ -383,71 +541,50 @@ function M.setup(opts)
 		group = group,
 		callback = function(ev)
 			local client = vim.lsp.get_client_by_id(ev.data.client_id)
-			if not client then
+			local root_dir = client and client.config.root_dir
+			if not client or not root_dir or root_dir == "" then
+				return
+			end
+			-- Neovim is already watching for this client
+			if vim.tbl_get(client.capabilities, "workspace", "didChangeWatchedFiles", "dynamicRegistration") then
 				return
 			end
 
-			local root_dir = client.config and client.config.root_dir
-			if not root_dir or root_dir == "" then
-				return
-			end
-
-			client_root[client.id] = root_dir
-
+			root_dir = vim.fs.normalize(root_dir)
 			local st = roots[root_dir]
-			if not st then
-				st = {
-					watchers = {},
-					clients = {},
-					allow = { ext = {}, name = {} },
-					pending = {},
-					warned_watch_fail = false,
-					warned_no_map = {},
-					watching_started = false,
-					watching_announced = false,
-				}
-				roots[root_dir] = st
-
-				ensure_timer(st, debounce_ms)
+			if st and st.clients[client.id] then
+				return
 			end
 
-			-- Ensure client is registered before any notifications can fire
-			st.clients[client.id] = true
-
-			-- Merge allow-list and start watchers only when we have something to track
-			merge_allow(st.allow, compute_allow_for_client(st, client))
-			maybe_start_watchers(st, root_dir, ignored_extra)
+			local allow = compute_allow_for_client(client)
+			if vim.tbl_isempty(allow.ext) and vim.tbl_isempty(allow.name) then
+				return
+			end
+			st = st or start_root(root_dir, debounce_ms, ignored_extra)
+			st.clients[client.id] = allow
 		end,
 	})
 
+	-- LspDetach fires for every buffer that closes, not just when the client exits, and a client without
+	-- buffers still needs to hear about changes. So look at which clients are left once this one settled.
 	vim.api.nvim_create_autocmd("LspDetach", {
 		group = group,
+		callback = function()
+			vim.defer_fn(prune, 1000)
+		end,
+	})
+
+	vim.api.nvim_create_autocmd("BufWipeout", {
+		group = group,
 		callback = function(ev)
-			local cid = ev.data.client_id
-
-			local root_dir = client_root[cid]
-			client_root[cid] = nil
-
-			if not root_dir or root_dir == "" then
-				return
-			end
-
-			local st = roots[root_dir]
-			if not st then
-				return
-			end
-
-			st.clients[cid] = nil
-			if vim.tbl_isempty(st.clients) then
-				stop_root(root_dir)
-			end
+			orphans[ev.buf] = nil
 		end,
 	})
 
 	vim.api.nvim_create_autocmd("VimLeavePre", {
 		group = group,
 		callback = function()
-			for root_dir, _ in pairs(roots) do
+			for root_dir in pairs(roots) do
 				stop_root(root_dir)
 			end
 		end,
