@@ -22,7 +22,9 @@ require("snacks").setup({
 		ui_select = true,
 		layout = { preset = "default" },
 		layouts = {
+			default = { fullscreen = true },
 			vertical = {
+				fullscreen = true,
 				layout = {
 					backdrop = false,
 					width = 0.8,

@@ -2,6 +2,8 @@
 -- stays on snacks, see fredrik.pack.snacks.
 require("fff").setup({
 	layout = {
+		width = 1,
+		height = 1,
 		prompt_position = "top",
 	},
 	-- Match the navigation keys of the snacks pickers
